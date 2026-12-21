@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily backup of the Fitxa database (7 copies kept)
+
+[Service]
+Type=oneshot
+User=fitxa
+Group=fitxa
+IOSchedulingClass=idle
+Nice=10
+UMask=0077
+ExecStart=/usr/bin/bash -c 'set -euo pipefail; mkdir -p /var/lib/fitxa/backup; ts="$(date +%Y%m%d-%H%M%S)"; /usr/bin/sqlite3 /var/lib/fitxa/fitxa.db ".backup /var/lib/fitxa/backup/fitxa-${ts}.db"; ls -1t /var/lib/fitxa/backup/fitxa-*.db | tail -n +8 | xargs -r rm -f'

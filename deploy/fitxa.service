@@ -1,0 +1,22 @@
+[Unit]
+Description=Fitxa MCP server (state sheets)
+After=network.target
+
+[Service]
+Type=simple
+User=fitxa
+Group=fitxa
+ExecStart=/usr/bin/node /opt/fitxa/build/index.js
+WorkingDirectory=/opt/fitxa
+EnvironmentFile=/etc/fitxa/fitxa.env
+Restart=on-failure
+RestartSec=5
+MemoryMax=200M
+CPUQuota=25%
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/fitxa
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

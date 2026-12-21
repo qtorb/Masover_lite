@@ -194,32 +194,67 @@ export class Store {
     return r ?? null;
   }
 
-  private writeVersion(p: ProjectRow, sheet: Sheet, author: string): void {
-    const now = Date.now();
+  /** Test hook: move a recorded read in time (T4, T15). */
+  setReadTime(author: string, projectId: string, readAtMs: number): void {
+    this.db
+      .prepare("UPDATE reads SET read_at = ? WHERE author = ? AND project_id = ?")
+      .run(readAtMs, author, projectId);
+  }
+
+  /** Insert a full copy of the given sheet into history under the given version. */
+  private insertHistory(projectId: string, version: number, sheet: Sheet, savedBy: string, savedAt: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO history (project_id, version, sheet, saved_by, saved_at) VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(projectId, version, JSON.stringify(sheet), savedBy, savedAt);
+  }
+
+  /** The author that saved a given past version, from history. */
+  private historySaver(projectId: string, version: number): string | null {
+    const r = this.db
+      .prepare("SELECT saved_by FROM history WHERE project_id = ? AND version = ?")
+      .get(projectId, version) as { saved_by: string } | undefined;
+    return r ? r.saved_by : null;
+  }
+
+  /** Keep only the last HISTORY_KEEP versions of a project's history. */
+  private pruneHistory(projectId: string): void {
+    this.db
+      .prepare(
+        `DELETE FROM history WHERE project_id = ? AND version NOT IN (
+           SELECT version FROM history WHERE project_id = ? ORDER BY version DESC LIMIT ?
+         )`
+      )
+      .run(projectId, projectId, HISTORY_KEEP);
+  }
+
+  /**
+   * Accept a new sheet: v1 is snapshotted on its first save; every accepted save
+   * records the resulting sheet in history and bumps version by exactly +1.
+   */
+  private writeVersion(p: ProjectRow, sheet: Sheet, author: string, now = Date.now()): void {
+    const newVersion = p.version + 1;
     const tx = this.db.transaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO history (project_id, version, sheet, saved_by, saved_at) VALUES (?, ?, ?, ?, ?)`
-        )
-        .run(p.id, p.version, JSON.stringify(p.sheet), p.saved_by ?? author, now);
-      // keep exactly the last HISTORY_KEEP saved versions of each sheet
-      this.db
-        .prepare(
-          `DELETE FROM history WHERE project_id = ? AND version < ?`
-        )
-        .run(p.id, p.version - HISTORY_KEEP + 1);
+      if (p.version === 1 && p.saved_at === null) {
+        this.insertHistory(p.id, 1, p.sheet, author, now);
+      } else if (p.saved_by !== null) {
+        this.insertHistory(p.id, p.version, p.sheet, p.saved_by, p.saved_at ?? now);
+      }
+      this.insertHistory(p.id, newVersion, sheet, author, now);
+      this.pruneHistory(p.id);
       this.db
         .prepare(
           `UPDATE projects SET sheet = ?, version = ?, saved_by = ?, saved_at = ? WHERE id = ?`
         )
-        .run(JSON.stringify(sheet), p.version + 1, author, now, p.id);
+        .run(JSON.stringify(sheet), newVersion, author, now, p.id);
     });
     tx();
   }
 
   // ---------- tools ----------
 
-  readProject(args: { project?: string; history?: boolean }, o: CallOpts): ToolResult {
+  readProject(args: { project?: string; history?: boolean }, o: CallOpts, now = Date.now()): ToolResult {
     const { project, history } = args;
     if (project === undefined || project === null || project === "") {
       const projects = this.listProjects().map((p) => ({
@@ -229,9 +264,9 @@ export class Store {
         saved:
           p.saved_at === null
             ? "not saved yet"
-            : `saved ${agoText(Date.now() - p.saved_at)} ago by ${p.saved_by}`
+            : `saved ${agoText(now - p.saved_at)} ago by ${p.saved_by}`
       }));
-      return { code: "ok", payload: { projects, counters: this.counters7d() } };
+      return { code: "ok", payload: { projects, counters: this.counters7d(now) } };
     }
     const p = this.getProject(String(project));
     if (!p) {
@@ -252,8 +287,9 @@ export class Store {
       headerLine({
         savedAgoMs: p.saved_at,
         savedBy: p.saved_by,
-        version: p.version
-      }).replace(/^Saved/, "Saved"),
+        version: p.version,
+        now
+      }),
       MARKER_START,
       JSON.stringify(histBody, null, 2),
       MARKER_END
@@ -312,7 +348,8 @@ export class Store {
 
   saveProject(
     args: { project?: string; base_version?: number; sheet?: unknown; remove?: unknown },
-    o: CallOpts
+    o: CallOpts,
+    now = Date.now()
   ): ToolResult {
     const pid = String(args.project ?? "");
     const p = this.getProject(pid);
@@ -326,7 +363,7 @@ export class Store {
     }
     // b. fresh read at current version
     const rd = this.getRead(o.author, p.id);
-    if (!rd || rd.version !== p.version || Date.now() - rd.read_at > READ_WINDOW_MS) {
+    if (!rd || rd.version !== p.version || now - rd.read_at > READ_WINDOW_MS) {
       this.logCall({ ...o, project: p.id }, "save_project", "E_READ_FIRST");
       return { code: "E_READ_FIRST", payload: { message: ERRORS.E_READ_FIRST } };
     }
@@ -349,10 +386,10 @@ export class Store {
       this.logCall({ ...o, project: p.id }, "save_project", "E_SHAPE");
       return { code: "E_SHAPE", payload: { message: fieldErr("remove") } };
     }
-    let norm = normaliseSheet(p.sheet, args.sheet, args.remove, Date.now());
+    let norm = normaliseSheet(p.sheet, args.sheet, args.remove, now);
     if (norm.removedKept.length > 0) {
       // ids freed by this very save may be reused by new items in it
-      norm = normaliseSheet(p.sheet, args.sheet, args.remove, Date.now(), norm.removedKept);
+      norm = normaliseSheet(p.sheet, args.sheet, args.remove, now, norm.removedKept);
     }
     if (norm.dropped.length > 0) {
       this.logCall({ ...o, project: p.id }, "save_project", "E_DROPPED");
@@ -371,7 +408,7 @@ export class Store {
     if (this.isHandoff(p.id, o.author, p.version, rd.version)) {
       this.logCall({ ...o, project: p.id }, "handoff", "ok");
     }
-    this.writeVersion(p, norm.sheet, o.author);
+    this.writeVersion(p, norm.sheet, o.author, now);
     const updated = this.getProject(p.id)!;
     this.setRead(o.author, p.id, updated.version);
     this.logCall({ ...o, project: p.id }, "save_project", "ok");
@@ -501,12 +538,18 @@ export class Store {
     versionBefore: number,
     readVersionBeforeSave: number | null
   ): boolean {
-    if (versionBefore <= 1) return false;
+    if (versionBefore < 1) return false;
     if (readVersionBeforeSave !== versionBefore) return false;
-    const prev = this.db
-      .prepare("SELECT saved_by FROM history WHERE project_id = ? AND version = ?")
-      .get(projectId, versionBefore) as { saved_by: string } | undefined;
-    if (!prev || prev.saved_by === author) return false;
+    // who saved the current version right now?
+    const cur = this.db
+      .prepare("SELECT saved_by FROM projects WHERE id = ?")
+      .get(projectId) as { saved_by: string | null } | undefined;
+    let prevAuthor = cur?.saved_by ?? null;
+    if (prevAuthor === null) {
+      // never saved: the sheet in place is v1 from creation; history may hold it
+      prevAuthor = this.historySaver(projectId, versionBefore);
+    }
+    if (prevAuthor === null || prevAuthor === author) return false;
     return true;
   }
 

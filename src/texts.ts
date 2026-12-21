@@ -58,11 +58,13 @@ export function headerLine(input: {
   savedAgoMs: number | null;
   savedBy: string | null;
   version: number;
+  now?: number;
 }): string {
   if (input.savedAgoMs === null || input.savedBy === null) {
     return "Not saved yet · version 1.";
   }
-  return `Saved ${ageText(input.savedAgoMs)} ago by ${input.savedBy} · version ${input.version}.`;
+  const now = input.now ?? Date.now();
+  return `Saved ${ageText(now - input.savedAgoMs)} ago by ${input.savedBy} · version ${input.version}.`;
 }
 
 export function ageText(ms: number): string {

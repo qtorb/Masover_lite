@@ -95,7 +95,17 @@ export function handleRegister(req: Request, res: Response, deps: AuthRouterDeps
   });
 }
 
+function qsOf(q: Record<string, unknown>): string {
+  return new URLSearchParams(
+    Object.entries(q).map(([k, v]) => [k, String(v)])
+  ).toString();
+}
+
 function authorizeEmailPage(res: Response, q: Record<string, string>, error?: string): void {
+  // MQ1-2d: the form's action must carry the same query string as the page.
+  // A browser posts to the action URL exactly as written, with NO query string
+  // of its own, so /authorize would find nothing in req.query.
+  const action = "/authorize" + (Object.keys(q).length > 0 ? "?" + qsOf(q) : "");
   const hidden = Object.entries(q)
     .filter(([k]) => k !== "email")
     .map(([k, v]) => `<input type="hidden" name="${htmlEscape(k)}" value="${htmlEscape(v)}">`)
@@ -103,7 +113,7 @@ function authorizeEmailPage(res: Response, q: Record<string, string>, error?: st
   const body =
     `<h1>${AUTH_TEXTS.title}</h1>` +
     (error ? `<p>${htmlEscape(error)}</p>` : "") +
-    `<form method="post" action="/authorize">` +
+    `<form method="post" action="${htmlEscape(action)}">` +
     hidden +
     `<label>${AUTH_TEXTS.labelEmail}<input type="email" name="email" required></label>` +
     `<button type="submit">${AUTH_TEXTS.buttonSendCode}</button>` +
@@ -133,9 +143,7 @@ export async function handleAuthorizePost(req: Request, res: Response, deps: Aut
     res.status(400).json({ error: "invalid_request" });
     return;
   }
-  const qs = new URLSearchParams(
-    Object.fromEntries(Object.entries(q).map(([k, v]) => [k, String(v)]))
-  ).toString();
+  const qs = qsOf(q);
   const verifyAction = "/authorize/verify" + (qs.length > 0 ? "?" + qs : "");
   const after =
     `<h1>${AUTH_TEXTS.title}</h1><p>${AUTH_TEXTS.afterSubmit}</p>` +

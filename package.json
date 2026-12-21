@@ -1,0 +1,29 @@
+{
+  "name": "fitxa",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Fitxa: one shared state sheet per real project (remote MCP server)",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node build/index.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.31.0",
+    "better-sqlite3": "12.4.1",
+    "express": "5.2.1",
+    "nodemailer": "7.0.11"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "7.6.13",
+    "@types/express": "5.0.6",
+    "@types/node": "22.19.6",
+    "@types/nodemailer": "^7.0.12",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  }
+}

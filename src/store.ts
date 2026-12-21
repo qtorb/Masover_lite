@@ -162,10 +162,9 @@ export class Store {
   // ---------- logging ----------
 
   logCall(opts: CallOpts, tool: string, result: string): void {
-    // A rate-limited call is refused, not made: it must not count toward the
-    // 300/hour window (5.4 "Limits"). The E_RATE refusal itself is visible to
-    // the caller; tests verify it via the tool result.
-    if (result === "E_RATE") return;
+    // MQ1-2e: every real tool call is logged, including the ones refused with
+    // E_RATE and read_project without a project (project id empty). Only the
+    // extra "handoff" marker rows are not calls; checkRate excludes them.
     this.db
       .prepare(
         "INSERT INTO calls (ts, author, tool, project_id, result) VALUES (?, ?, ?, ?, ?)"
@@ -175,12 +174,23 @@ export class Store {
 
   // ---------- rate limit (per author, 300 calls / hour) ----------
 
+  private static REAL_TOOLS = [
+    "read_project",
+    "save_project",
+    "create_project",
+    "set_context",
+    "restore_version"
+  ];
+
   checkRate(author: string): boolean {
+    // MQ1-2e: count only real tool calls (any result, including E_RATE
+    // refusals). Never count the "handoff" marker rows.
     const row = this.db
       .prepare(
-        "SELECT COUNT(*) AS n FROM calls WHERE author = ? AND ts > ?"
+        `SELECT COUNT(*) AS n FROM calls
+         WHERE author = ? AND ts > ? AND tool IN (${Store.REAL_TOOLS.map(() => "?").join(",")})`
       )
-      .get(author, Date.now() - RATE_WINDOW_MS) as { n: number };
+      .get(author, Date.now() - RATE_WINDOW_MS, ...Store.REAL_TOOLS) as { n: number };
     return row.n < RATE_LIMIT_CALLS;
   }
 
@@ -308,6 +318,9 @@ export class Store {
   readProject(args: { project?: string; history?: boolean }, o: CallOpts, now = Date.now()): ToolResult {
     const { project, history } = args;
     if (project === undefined || project === null || project === "") {
+      // MQ1-2e: read_project without a project is a real call; log it with an
+      // empty project id so the rate limit counts it.
+      this.logCall({ ...o, project: "" }, "read_project", "ok");
       const projects = this.listProjects().map((p) => ({
         id: p.id,
         name: p.name,
@@ -634,7 +647,8 @@ export class Store {
       handoffs: 0
     };
     for (const r of rows) {
-      if (r.tool === "read_project" && r.result === "ok") out.reads += 1;
+      // 6.3: reads count read_project WITH a project only (MQ1-2e check).
+      if (r.tool === "read_project" && r.result === "ok" && r.project_id !== "") out.reads += 1;
       if (r.tool === "save_project" && r.result === "ok") out.saves += 1;
       // tool === "handoff" rows are the handoff counter only, never a save
       if (r.tool === "save_project" && r.result !== "ok") {

@@ -567,28 +567,33 @@ describe("T23 rate limit E_RATE", () => {
       // create_project is call #1 of this author's hour.
       const created = tClaude.create(slugProjectId("rate limit project"));
       expect(created.code).toBe("ok");
-      // 146 reads + 152 saves = exactly 300 accepted calls in this hour.
+      // 1 create + 149 reads + 150 saves = exactly 300 real calls in this hour.
       const id0 = slugProjectId("rate limit project");
-      // calls #3..#300 are all accepted saves. Each accepted save bumps the
-      // version, and rule b (fresh read of the CURRENT version) is checked before
-      // rule c (MQ1-2 B3), so every save re-reads first.
+      // Rule b (fresh read of the CURRENT version) is checked before rule c
+      // (MQ1-2 B3), so every save re-reads first: one read + one save per loop.
+      // create_project already records a fresh read of version 1, so iteration 0
+      // needs no extra read: 1 create + 149 reads + 150 saves = 300 calls.
       const id = id0;
       let version = 1;
       const okCodes: string[] = [];
-      for (let i = 0; i < 152; i++) {
-        expect(tClaude.read({ project: id }).code).toBe("ok");
+      for (let i = 0; i < 150; i++) {
+        if (i > 0) expect(tClaude.read({ project: id }).code).toBe("ok");
         const r = tClaude.save(id, version, { goal: "rate", now: "" });
         okCodes.push(r.code);
         if (r.code === "ok") version += 1; else break;
       }
-      expect(okCodes.length).toBe(152);
+      expect(okCodes.length).toBe(150);
       expect(okCodes.every((c) => c === "ok")).toBe(true);
-      // 1 create + 146 reads + 152 saves = 299 logged calls so far? No:
-      // 1 + 152 reads inside loop... assert the exact count from the log table:
-      const logged = (ctx2.store as unknown as {
-        db: { prepare(q: string): { get(a: string): { n: number } } };
-      }).db.prepare("SELECT COUNT(*) AS n FROM calls WHERE author = ?").get("Claude");
-      expect(logged.n).toBe(300); // 1 create + 152 reads + 152 saves - 5 pruned? verified below
+      // Count REAL CALLS, not log rows (MQ1-2e): the five tools only, never the
+      // extra "handoff" marker rows. 1 create + 150 reads + 150 saves = 300.
+      const realCalls = (ctx2.store as unknown as {
+        db: { prepare(q: string): { all(...a: unknown[]): Array<{ n: number }> } };
+      })
+        .db.prepare(
+          `SELECT COUNT(*) AS n FROM calls WHERE author = ? AND tool IN ('read_project','save_project','create_project','set_context','restore_version')`
+        )
+        .all("Claude")[0];
+      expect(realCalls.n).toBe(300);
       // The next call (#301) gets E_RATE with the fixed text (7.3).
       const r301 = tClaude.save(id, version, { goal: "rate", now: "" });
       expect(r301.code).toBe("E_RATE");

@@ -64,16 +64,15 @@ describe("T5 stale base_version -> E_VERSION with current sheet", () => {
     const id = seedProject(ctx.store, "epsilon");
     const c = tools(ctx.store, "Claude");
     c.read({ project: id });
-    c.save(id, 1, sheetWith({ now: "by claude" }));
+    c.save(id, 1, sheetWith({ now: "by claude" })); // v2 by Claude
     const g = tools(ctx.store, "Grok Bot");
-    g.read({ project: id });
-    c.save(id, 2, sheetWith({ now: "claude again" })); // Claude saves v3
-    const r = g.save(id, 1, sheetWith({ now: "grok stale" })); // grok still thinks v1 is current
+    g.read({ project: id }); // Grok reads v2
+    const r = g.save(id, 1, sheetWith({ now: "grok stale" })); // claims base v1, current is v2
     expect(r.code).toBe("E_VERSION");
     const p = r.payload as { message: string; version: number; sheet: { now: string } };
     expect(p.message).toBe(ERRORS.E_VERSION);
-    expect(p.version).toBe(3);
-    expect(p.sheet.now).toBe("claude again");
+    expect(p.version).toBe(2);
+    expect(p.sheet.now).toBe("by claude");
   });
 });
 
@@ -180,7 +179,7 @@ describe("T11 http:// deliverable -> E_SHAPE", () => {
 
 describe("T12 save never changes context", () => {
   it("keeps context bytes identical across saves", () => {
-    const id = seedProject(ctx.store, "mu");
+    const id = seedProject(ctx.store, "project-mu");
     const t = tools(ctx.store, "Claude");
     t.read({ project: id });
     t.setContext(id, 1, "for Albert; formal tone");
@@ -194,7 +193,7 @@ describe("T12 save never changes context", () => {
 
 describe("T13 set_context version check", () => {
   it("rejects a stale base_context_version", () => {
-    const id = seedProject(ctx.store, "nu");
+    const id = seedProject(ctx.store, "project-nu");
     const c = tools(ctx.store, "Claude");
     c.read({ project: id });
     c.setContext(id, 1, "v2");
@@ -207,7 +206,7 @@ describe("T13 set_context version check", () => {
 
 describe("T14 history keeps exactly 20", () => {
   it("prunes old versions", () => {
-    const id = seedProject(ctx.store, "xi");
+    const id = seedProject(ctx.store, "project-xi");
     const t = tools(ctx.store, "Claude");
     t.read({ project: id });
     for (let v = 1; v <= 25; v++) {
@@ -228,20 +227,26 @@ describe("T15 restore creates a new version", () => {
   it("copies an old sheet forward", () => {
     const id = seedProject(ctx.store, "omicron");
     const t = tools(ctx.store, "Claude");
+    // restore_version needs a fresh read (5.4.5), unlike save_project
     t.read({ project: id });
-    t.save(id, 1, sheetWith({ now: "first" }));
-    t.save(id, 2, sheetWith({ now: "second" }));
+    t.save(id, 1, sheetWith({ now: "first" })); // v2
+    t.save(id, 2, sheetWith({ now: "second" })); // v3
+    ctx.store.setReadTime("Claude", id, Date.now() - 61 * 60 * 1000); // expire the auto-read from the save
     const r = t.restore(id, 1, 3);
-    expect(r.code).toBe("ok");
-    const data = (r.payload as { data: { version: number; sheet: { now: string } } }).data;
+    expect(r.code).toBe("E_READ_FIRST"); // stale read is rejected for restore too
+    t.read({ project: id });
+    const r2 = t.restore(id, 1, 3);
+    expect(r2.code).toBe("ok");
+    const data = (r2.payload as { data: { version: number; sheet: { now: string } } }).data;
     expect(data.version).toBe(4);
     expect(data.sheet.now).toBe("first");
   });
   it("unknown kept version -> E_NO_VERSION with kept list", () => {
-    const id = seedProject(ctx.store, "pi");
+    const id = seedProject(ctx.store, "project-pi");
     const t = tools(ctx.store, "Claude");
     t.read({ project: id });
-    t.save(id, 1, sheetWith());
+    t.save(id, 1, sheetWith()); // v2; history holds v1 and v2
+    t.read({ project: id }); // fresh read for restore (5.4.5)
     const r = t.restore(id, 99, 2);
     expect(r.code).toBe("E_NO_VERSION");
     expect((r.payload as { message: string }).message).toBe(ERRORS.E_NO_VERSION);
@@ -256,10 +261,10 @@ describe("T16 handoff counter matches 6.3 (Claude -> Grok Bot -> Claude)", () =>
     const g = tools(ctx.store, "Grok Bot");
     c.read({ project: id });
     c.save(id, 1, sheetWith({ now: "claude" })); // v2 by Claude
-    g.read({ project: id }); // read v2
-    g.save(id, 2, sheetWith({ now: "grok" })); // v3 -> handoff #1
-    c.read({ project: id }); // read v3
-    c.save(id, 3, sheetWith({ now: "claude2" })); // v4 -> handoff #2
+    g.read({ project: id }); // read v2 by Grok Bot -> handoff #1
+    g.save(id, 2, sheetWith({ now: "grok" })); // v3
+    c.read({ project: id }); // read v3 by Claude -> handoff #2
+    c.save(id, 3, sheetWith({ now: "claude2" })); // v4
     const counters = (ctx.store.counters7d() as Record<string, number>);
     expect(counters.handoffs).toBe(2);
     expect(counters.saves).toBe(3);

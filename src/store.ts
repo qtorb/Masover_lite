@@ -24,6 +24,9 @@ export interface ProjectRow {
   version: number;
   saved_by: string | null;
   saved_at: number | null;
+  next_d: number;
+  next_p: number;
+  next_l: number;
 }
 
 export interface ToolResult {
@@ -67,8 +70,21 @@ export class Store {
         sheet TEXT NOT NULL,
         version INTEGER NOT NULL DEFAULT 1,
         saved_by TEXT,
-        saved_at INTEGER
+        saved_at INTEGER,
+        next_d INTEGER NOT NULL DEFAULT 1,
+        next_p INTEGER NOT NULL DEFAULT 1,
+        next_l INTEGER NOT NULL DEFAULT 1
       );
+    `);
+    // A4: per-project id counters, only ever increasing. Add them to databases
+    // created before MQ1-2 (older rows start above any id already in the sheet).
+    for (const col of ["next_d", "next_p", "next_l"] as const) {
+      const info = this.db.prepare("PRAGMA table_info(projects)").all() as Array<{ name: string }>;
+      if (!info.some((c) => c.name === col)) {
+        this.db.exec("ALTER TABLE projects ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 1");
+      }
+    }
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS history (
         project_id TEXT NOT NULL,
         version INTEGER NOT NULL,
@@ -126,6 +142,21 @@ export class Store {
         consumed INTEGER NOT NULL DEFAULT 0
       );
     `);
+    // A4: seed counters for rows migrated from a pre-MQ1-2 database.
+    this.db.exec(`
+      UPDATE projects SET next_d = MAX(next_d, COALESCE((
+          SELECT MAX(CAST(substr(j.value->>'id', 2) AS INTEGER)) + 1
+          FROM json_each(json_extract(projects.sheet, '$.decisions')) j
+          WHERE j.value->>'id' LIKE 'D%'), 1));
+      UPDATE projects SET next_p = MAX(next_p, COALESCE((
+          SELECT MAX(CAST(substr(j.value->>'id', 2) AS INTEGER)) + 1
+          FROM json_each(json_extract(projects.sheet, '$.pending')) j
+          WHERE j.value->>'id' LIKE 'P%'), 1));
+      UPDATE projects SET next_l = MAX(next_l, COALESCE((
+          SELECT MAX(CAST(substr(j.value->>'id', 2) AS INTEGER)) + 1
+          FROM json_each(json_extract(projects.sheet, '$.deliverables')) j
+          WHERE j.value->>'id' LIKE 'L%'), 1));
+    `);
   }
 
   // ---------- logging ----------
@@ -174,7 +205,10 @@ export class Store {
       sheet: jparse<Sheet>(String(r.sheet), emptySheet()),
       version: Number(r.version),
       saved_by: r.saved_by === null || r.saved_by === undefined ? null : String(r.saved_by),
-      saved_at: r.saved_at === null || r.saved_at === undefined ? null : Number(r.saved_at)
+      saved_at: r.saved_at === null || r.saved_at === undefined ? null : Number(r.saved_at),
+      next_d: Number(r.next_d ?? 1),
+      next_p: Number(r.next_p ?? 1),
+      next_l: Number(r.next_l ?? 1)
     };
   }
 
@@ -201,8 +235,10 @@ export class Store {
       .run(readAtMs, author, projectId);
   }
 
-  /** Insert a full copy of the given sheet into history under the given version. */
+  /** Store a full copy of the given sheet in history under the given version (A5). */
   private insertHistory(projectId: string, version: number, sheet: Sheet, savedBy: string, savedAt: number): void {
+    // One row per version: replace any earlier row for it so pruning never sees duplicates.
+    this.db.prepare("DELETE FROM history WHERE project_id = ? AND version = ?").run(projectId, version);
     this.db
       .prepare(
         `INSERT INTO history (project_id, version, sheet, saved_by, saved_at) VALUES (?, ?, ?, ?, ?)`
@@ -210,13 +246,6 @@ export class Store {
       .run(projectId, version, JSON.stringify(sheet), savedBy, savedAt);
   }
 
-  /** The author that saved a given past version, from history. */
-  private historySaver(projectId: string, version: number): string | null {
-    const r = this.db
-      .prepare("SELECT saved_by FROM history WHERE project_id = ? AND version = ?")
-      .get(projectId, version) as { saved_by: string } | undefined;
-    return r ? r.saved_by : null;
-  }
 
   /** Keep only the last HISTORY_KEEP versions of a project's history. */
   private pruneHistory(projectId: string): void {
@@ -230,24 +259,42 @@ export class Store {
   }
 
   /**
-   * Accept a new sheet: v1 is snapshotted on its first save; every accepted save
-   * records the resulting sheet in history and bumps version by exactly +1.
+   * A5: every version is stored in history with its own saved_by and saved_at,
+   * written when that version was saved (the current version included).
+   * Keeps the HISTORY_KEEP most recent versions including the current one.
    */
-  private writeVersion(p: ProjectRow, sheet: Sheet, author: string, now = Date.now()): void {
+  private writeVersion(
+    p: ProjectRow,
+    sheet: Sheet,
+    author: string,
+    now = Date.now(),
+    counters?: { next_d: number; next_p: number; next_l: number }
+  ): void {
     const newVersion = p.version + 1;
     const tx = this.db.transaction(() => {
-      if (p.version === 1 && p.saved_at === null) {
-        this.insertHistory(p.id, 1, p.sheet, author, now);
-      } else if (p.saved_by !== null) {
-        this.insertHistory(p.id, p.version, p.sheet, p.saved_by, p.saved_at ?? now);
+      if (p.saved_at !== null && p.saved_by !== null) {
+        // the version being replaced keeps its original author and time
+        this.insertHistory(p.id, p.version, p.sheet, p.saved_by, p.saved_at);
+      } else {
+        // never-saved v1 (creation): store the sheet exactly as it stands now
+        this.insertHistory(p.id, p.version, p.sheet, p.saved_by ?? "Fitxa", now);
       }
       this.insertHistory(p.id, newVersion, sheet, author, now);
       this.pruneHistory(p.id);
-      this.db
-        .prepare(
-          `UPDATE projects SET sheet = ?, version = ?, saved_by = ?, saved_at = ? WHERE id = ?`
-        )
-        .run(JSON.stringify(sheet), newVersion, author, now, p.id);
+      if (counters) {
+        this.db
+          .prepare(
+            `UPDATE projects SET sheet = ?, version = ?, saved_by = ?, saved_at = ?,
+             next_d = ?, next_p = ?, next_l = ? WHERE id = ?`
+          )
+          .run(JSON.stringify(sheet), newVersion, author, now, counters.next_d, counters.next_p, counters.next_l, p.id);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE projects SET sheet = ?, version = ?, saved_by = ?, saved_at = ? WHERE id = ?`
+          )
+          .run(JSON.stringify(sheet), newVersion, author, now, p.id);
+      }
     });
     tx();
   }
@@ -285,6 +332,7 @@ export class Store {
     const histBody = history === true ? { ...body, history: this.keptVersions(p.id) } : body;
     const lines = [
       headerLine({
+        // A2: pass the saved_at timestamp; headerLine computes Date.now() - saved_at.
         savedAgoMs: p.saved_at,
         savedBy: p.saved_by,
         version: p.version,
@@ -294,15 +342,25 @@ export class Store {
       JSON.stringify(histBody, null, 2),
       MARKER_END
     ];
-    return { code: "ok", payload: { text: lines.join("\n"), data: body } };
+    return { code: "ok", payload: { text: lines.join("\n"), data: histBody } };
   }
 
+  /**
+   * Versions kept in history (number, saved_by, saved_at). A5: the current version is
+   * included — its row is materialised from the projects table so it always appears.
+   */
   private keptVersions(projectId: string): Array<{ version: number; saved_by: string; saved_at: number }> {
-    return this.db
+    const rows = this.db
       .prepare(
         "SELECT version, saved_by, saved_at FROM history WHERE project_id = ? ORDER BY version ASC"
       )
       .all(projectId) as Array<{ version: number; saved_by: string; saved_at: number }>;
+    const p = this.getProject(projectId);
+    if (p && p.saved_at !== null && p.saved_by !== null && !rows.some((r) => r.version === p.version)) {
+      rows.push({ version: p.version, saved_by: p.saved_by, saved_at: p.saved_at });
+      rows.sort((a, b) => a.version - b.version);
+    }
+    return rows;
   }
 
   createProject(args: { name?: string; context?: string }, o: CallOpts): ToolResult {
@@ -311,8 +369,8 @@ export class Store {
       this.logCall(o, "create_project", "E_SHAPE");
       return { code: "E_SHAPE", payload: { message: fieldErr("name") } };
     }
-    const ctx = String(args.context ?? "");
-    if (Array.from(ctx).length > 3000) {
+    const ctxIn = String(args.context ?? "");
+    if (Array.from(ctxIn).length > 3000) {
       this.logCall(o, "create_project", "E_SHAPE");
       return { code: "E_SHAPE", payload: { message: fieldErr("context") } };
     }
@@ -325,19 +383,25 @@ export class Store {
       this.logCall({ ...o, project: id }, "create_project", "E_EXISTS");
       return { code: "E_EXISTS", payload: { message: ERRORS.E_EXISTS.replace("{id}", id) } };
     }
-    this.db
-      .prepare(
-        `INSERT INTO projects (id, name, context, context_version, sheet, version, saved_by, saved_at)
-         VALUES (?, ?, ?, 1, ?, 1, NULL, NULL)`
-      )
-      .run(id, name, ctx, JSON.stringify(emptySheet()));
-    this.setRead(o.author, id, 1);
-    this.logCall({ ...o, project: id }, "create_project", "ok");
+    // A5: version 1 is recorded in history at creation, with its own author and time.
+    const now = Date.now();
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO projects (id, name, context, context_version, sheet, version, saved_by, saved_at, next_d, next_p, next_l)
+           VALUES (?, ?, ?, 1, ?, 1, NULL, NULL, 1, 1, 1)`
+        )
+        .run(id, name, ctxIn, JSON.stringify(emptySheet()));
+      this.insertHistory(id, 1, emptySheet(), o.author, now);
+      this.setRead(o.author, id, 1);
+      this.logCall({ ...o, project: id }, "create_project", "ok");
+    });
+    tx();
     return {
       code: "ok",
       payload: {
         text: `Not saved yet · version 1.\n${MARKER_START}\n${JSON.stringify(
-          { id, name, context: ctx, context_version: 1, sheet: emptySheet(), version: 1 },
+          { id, name, context: ctxIn, context_version: 1, sheet: emptySheet(), version: 1 },
           null,
           2
         )}\n${MARKER_END}`,
@@ -375,22 +439,12 @@ export class Store {
         payload: { message: ERRORS.E_VERSION, version: p.version, sheet: p.sheet }
       };
     }
-    // d/e/f
-    const shape = shapeError(args.sheet);
-    if (shape) {
-      this.logCall({ ...o, project: p.id }, "save_project", "E_SHAPE");
-      return { code: "E_SHAPE", payload: { message: fieldErr(shape) } };
-    }
-    const rmErr = removeShapeError(args.remove);
-    if (rmErr) {
-      this.logCall({ ...o, project: p.id }, "save_project", "E_SHAPE");
-      return { code: "E_SHAPE", payload: { message: fieldErr("remove") } };
-    }
-    let norm = normaliseSheet(p.sheet, args.sheet, args.remove, now);
-    if (norm.removedKept.length > 0) {
-      // ids freed by this very save may be reused by new items in it
-      norm = normaliseSheet(p.sheet, args.sheet, args.remove, now, norm.removedKept);
-    }
+    // d/e/f (rule f is checked last, after the id rules, as in 5.4)
+    const norm = normaliseSheet(p.sheet, args.sheet, args.remove, now, {
+      next_d: p.next_d,
+      next_p: p.next_p,
+      next_l: p.next_l
+    });
     if (norm.dropped.length > 0) {
       this.logCall({ ...o, project: p.id }, "save_project", "E_DROPPED");
       return {
@@ -405,10 +459,22 @@ export class Store {
         payload: { message: ERRORS.E_DECISION_CHANGED.replace("{id}", norm.changedDecisionId) }
       };
     }
-    if (this.isHandoff(p.id, o.author, p.version, rd.version)) {
+    const shape = shapeError(args.sheet);
+    if (shape) {
+      this.logCall({ ...o, project: p.id }, "save_project", "E_SHAPE");
+      return { code: "E_SHAPE", payload: { message: fieldErr(shape) } };
+    }
+    const rmErr = removeShapeError(args.remove);
+    if (rmErr) {
+      this.logCall({ ...o, project: p.id }, "save_project", "E_SHAPE");
+      return { code: "E_SHAPE", payload: { message: fieldErr("remove") } };
+    }
+    // A3: handoff = save by author X where X read the current version before saving
+    // and that version was saved by a different author Y (6.3). Computed BEFORE the write.
+    if (this.isHandoff(p, o.author, rd)) {
       this.logCall({ ...o, project: p.id }, "handoff", "ok");
     }
-    this.writeVersion(p, norm.sheet, o.author, now);
+    this.writeVersion(p, norm.sheet, o.author, now, norm.counters);
     const updated = this.getProject(p.id)!;
     this.setRead(o.author, p.id, updated.version);
     this.logCall({ ...o, project: p.id }, "save_project", "ok");
@@ -512,7 +578,13 @@ export class Store {
       };
     }
     const oldSheet = jparse<Sheet>(row.sheet, emptySheet());
-    this.writeVersion(p, oldSheet, o.author);
+    // A4: the restored items keep their original ids; counters only ever increase.
+    const bumped = {
+      next_d: Math.max(p.next_d, highestId(oldSheet.decisions.map((x) => x.id)) + 1),
+      next_p: Math.max(p.next_p, highestId(oldSheet.pending.map((x) => x.id)) + 1),
+      next_l: Math.max(p.next_l, highestId(oldSheet.deliverables.map((x) => x.id)) + 1)
+    };
+    this.writeVersion(p, oldSheet, o.author, Date.now(), bumped);
     const updated = this.getProject(p.id)!;
     this.setRead(o.author, p.id, updated.version);
     this.logCall({ ...o, project: p.id }, "restore_version", "ok");
@@ -531,32 +603,23 @@ export class Store {
 
   // ---------- handoff detection (6.3) ----------
 
-  /** True when this save continues another author's work (6.3 handoff). */
-  isHandoff(
-    projectId: string,
-    author: string,
-    versionBefore: number,
-    readVersionBeforeSave: number | null
-  ): boolean {
-    if (versionBefore < 1) return false;
-    if (readVersionBeforeSave !== versionBefore) return false;
-    // who saved the current version right now?
-    const cur = this.db
-      .prepare("SELECT saved_by FROM projects WHERE id = ?")
-      .get(projectId) as { saved_by: string | null } | undefined;
-    let prevAuthor = cur?.saved_by ?? null;
-    if (prevAuthor === null) {
-      // never saved: the sheet in place is v1 from creation; history may hold it
-      prevAuthor = this.historySaver(projectId, versionBefore);
-    }
-    if (prevAuthor === null || prevAuthor === author) return false;
-    return true;
+  /**
+   * A3: True when this save continues another author's work: the author of the save (X)
+   * read the current version before saving, and that current version was saved by a
+   * different author (Y). Uses the projects row (the author of the version being
+   * replaced), never a history row written after the save.
+   */
+  isHandoff(p: ProjectRow, author: string, rd: { version: number; read_at: number } | null): boolean {
+    if (p.saved_by === null || p.saved_at === null) return false; // never saved yet
+    if (rd === null) return false;
+    if (rd.version !== p.version) return false; // X must have read that very version
+    return p.saved_by !== author;
   }
 
   // ---------- counters (6.3) ----------
 
-  counters7d(): Record<string, number> {
-    const since = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  counters7d(now = Date.now()): Record<string, number> {
+    const since = now - 7 * 24 * 60 * 60 * 1000;
     const rows = this.db
       .prepare("SELECT tool, result, author, project_id, ts FROM calls WHERE ts > ?")
       .all(since) as Array<{ tool: string; result: string; author: string; project_id: string; ts: number }>;
@@ -569,6 +632,7 @@ export class Store {
     for (const r of rows) {
       if (r.tool === "read_project" && r.result === "ok") out.reads += 1;
       if (r.tool === "save_project" && r.result === "ok") out.saves += 1;
+      // tool === "handoff" rows are the handoff counter only, never a save
       if (r.tool === "save_project" && r.result !== "ok") {
         out.rejected_saves += 1;
         out[`rejected_${r.result}`] = (out[`rejected_${r.result}`] ?? 0) + 1;
@@ -704,6 +768,15 @@ export class Store {
     });
     tx();
   }
+}
+
+function highestId(ids: string[]): number {
+  let m = 0;
+  for (const id of ids) {
+    const n = Number(String(id).slice(1));
+    if (Number.isFinite(n) && n > m) m = n;
+  }
+  return m;
 }
 
 function fieldErr(field: string): string {

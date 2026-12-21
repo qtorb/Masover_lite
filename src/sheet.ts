@@ -211,10 +211,18 @@ interface Counters {
   l: number;
 }
 
+/** Fitxa-assigned ids come from per-project, only-ever-increasing counters (A4). */
+export interface IdCounters {
+  next_d: number;
+  next_p: number;
+  next_l: number;
+}
+
 function nextId(prefix: "D" | "P" | "L", counters: Counters): string {
   const key = prefix.toLowerCase() as keyof Counters;
+  const id = `${prefix}${counters[key]}`;
   counters[key] += 1;
-  return `${prefix}${counters[key]}`;
+  return id;
 }
 
 /** decision.date is set by Fitxa (UTC day), never taken from the model. */
@@ -230,20 +238,23 @@ export interface NormaliseResult {
   removedKept: string[];
   /** id of an existing decision whose text changed */
   changedDecisionId: string | null;
+  /** counters after this normalisation (A4: only ever increasing) */
+  counters: IdCounters;
 }
 
 /**
  * Merge current sheet + incoming sheet according to 5.3/5.4:
  *  - every existing item id must survive (kept, edited where allowed, or listed in remove)
  *  - decision texts are immutable
- *  - new items come without id; Fitxa assigns ids, never reused
+ *  - new items come without id; Fitxa assigns them from per-project counters that
+ *    never go back and are never reused (A4), even inside one save
  */
 export function normaliseSheet(
   current: Sheet,
   incoming: unknown,
   remove: unknown,
   nowMs: number,
-  freedIds: string[] = []
+  countersIn?: IdCounters
 ): NormaliseResult {
   const s = (incoming ?? {}) as Record<string, unknown>;
   const removed = new Set(isStrArr(remove) ? remove : []);
@@ -252,10 +263,11 @@ export function normaliseSheet(
   const removedKept: string[] = [];
   let changedDecisionId: string | null = null;
 
+  // A4: ids come only from the stored, only-ever-increasing per-project counters.
   const counters: Counters = {
-    d: highest([...current.decisions.map((x) => x.id), ...freedIds]),
-    p: highest([...current.pending.map((x) => x.id), ...freedIds]),
-    l: highest([...current.deliverables.map((x) => x.id), ...freedIds])
+    d: Math.max(1, countersIn?.next_d ?? 1),
+    p: Math.max(1, countersIn?.next_p ?? 1),
+    l: Math.max(1, countersIn?.next_l ?? 1)
   };
 
   const keepDecision = new Map(current.decisions.map((d) => [d.id, d]));
@@ -264,6 +276,7 @@ export function normaliseSheet(
   for (const raw of (s.decisions ?? []) as DecisionIn[]) {
     const id = raw?.id;
     if (isStr(id) && keepDecision.has(id)) {
+      if (seenIds.has(id)) continue; // duplicate reference to an existing item: keep the first
       const old = keepDecision.get(id)!;
       seenIds.add(id);
       if ((raw.text ?? old.text) !== old.text) {
@@ -294,6 +307,7 @@ export function normaliseSheet(
   for (const raw of (s.pending ?? []) as PendingIn[]) {
     const id = raw?.id;
     if (isStr(id) && keepPending.has(id)) {
+      if (seenP.has(id)) continue; // duplicate reference: keep the first
       const old = keepPending.get(id)!;
       seenP.add(id);
       outPending.push({
@@ -324,6 +338,7 @@ export function normaliseSheet(
   for (const raw of (s.deliverables ?? []) as DeliverableIn[]) {
     const id = raw?.id;
     if (isStr(id) && keepDeliv.has(id)) {
+      if (seenL.has(id)) continue; // duplicate reference: keep the first
       seenL.add(id);
       const old = keepDeliv.get(id)!;
       outDeliv.push({
@@ -354,20 +369,17 @@ export function normaliseSheet(
     deliverables: outDeliv,
     handoff: isStr(s.handoff) ? s.handoff : ""
   };
-  return { sheet, dropped, removedKept, changedDecisionId };
+  return {
+    sheet,
+    dropped,
+    removedKept,
+    changedDecisionId,
+    counters: { next_d: counters.d, next_p: counters.p, next_l: counters.l }
+  };
 }
 
 function isStrArr(v: unknown): v is string[] {
   return Array.isArray(v) && v.every((x) => typeof x === "string");
-}
-
-function highest(ids: string[]): number {
-  let m = 0;
-  for (const id of ids) {
-    const n = Number(id.slice(1));
-    if (Number.isFinite(n) && n > m) m = n;
-  }
-  return m;
 }
 
 export function emptySheet(): Sheet {

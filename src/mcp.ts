@@ -199,15 +199,22 @@ function rateError() {
 }
 
 export class SessionRegistry {
-  private sessions = new Map<string, StreamableHTTPServerTransport>();
+  private sessions = new Map<string, { transport: StreamableHTTPServerTransport; author: string }>();
 
-  add(id: string, t: StreamableHTTPServerTransport): void {
-    this.sessions.set(id, t);
+  add(id: string, t: StreamableHTTPServerTransport, author: string): void {
+    this.sessions.set(id, { transport: t, author });
     t.onclose = () => this.sessions.delete(id);
   }
 
   get(id: string | undefined): StreamableHTTPServerTransport | undefined {
-    return id ? this.sessions.get(id) : undefined;
+    if (!id) return undefined;
+    return this.sessions.get(id)?.transport;
+  }
+
+  // A6 (MQ1-2): the author a session was created with. Undefined if unknown session.
+  authorOf(id: string | undefined): string | undefined {
+    if (!id) return undefined;
+    return this.sessions.get(id)?.author;
   }
 
   size(): number {

@@ -103,7 +103,7 @@ function authorizeEmailPage(res: Response, q: Record<string, string>, error?: st
   const body =
     `<h1>${AUTH_TEXTS.title}</h1>` +
     (error ? `<p>${htmlEscape(error)}</p>` : "") +
-    `<form method="post">` +
+    `<form method="post" action="/authorize">` +
     hidden +
     `<label>${AUTH_TEXTS.labelEmail}<input type="email" name="email" required></label>` +
     `<button type="submit">${AUTH_TEXTS.buttonSendCode}</button>` +
@@ -133,9 +133,13 @@ export async function handleAuthorizePost(req: Request, res: Response, deps: Aut
     res.status(400).json({ error: "invalid_request" });
     return;
   }
+  const qs = new URLSearchParams(
+    Object.fromEntries(Object.entries(q).map(([k, v]) => [k, String(v)]))
+  ).toString();
+  const verifyAction = "/authorize/verify" + (qs.length > 0 ? "?" + qs : "");
   const after =
     `<h1>${AUTH_TEXTS.title}</h1><p>${AUTH_TEXTS.afterSubmit}</p>` +
-    `<form method="post">` +
+    `<form method="post" action="${htmlEscape(verifyAction)}">` +
     `<input type="hidden" name="session" value="">` +
     `<label>${AUTH_TEXTS.labelCode}<input name="code" inputmode="numeric" autocomplete="one-time-code"></label>` +
     `<button type="submit">${AUTH_TEXTS.buttonConnect}</button>` +
@@ -157,12 +161,9 @@ export async function handleAuthorizePost(req: Request, res: Response, deps: Aut
     sessionToken = randomUUID();
     sessions.set(sessionToken, { email: "", created: Date.now() });
   }
-  const hiddenQ = Object.entries(q)
-    .map(([k, v]) => `<input type="hidden" name="${htmlEscape(k)}" value="${htmlEscape(String(v))}">`)
-    .join("");
   const body = after.replace(
     '<input type="hidden" name="session" value="">',
-    `<input type="hidden" name="session" value="${sessionToken}">` + hiddenQ
+    `<input type="hidden" name="session" value="${sessionToken}">`
   );
   res.status(200).type("html").send(page(AUTH_TEXTS.title, body));
 }

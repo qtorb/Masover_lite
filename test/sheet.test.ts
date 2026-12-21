@@ -12,7 +12,7 @@ afterEach(() => ctx.cleanup());
 const sheetWith = (over: Record<string, unknown> = {}) => ({
   goal: "build the thing",
   now: "step one",
-  decisions: [{ text: "use sqlite", by: "Claude" }],
+  decisions: [],
   pending: [],
   deliverables: [],
   handoff: "",
@@ -215,10 +215,10 @@ describe("T14 history keeps exactly 20", () => {
     const p = ctx.store.getProject(id)!;
     expect(p.version).toBe(26);
     const hist = tools(ctx.store, "Claude").read({ project: id, history: true });
-    const body = (hist.payload as { data: { history: Array<{ version: number }> } }).data.history;
-    expect(body.history.length).toBe(20);
-    expect(body.history[0].version).toBe(5);
-    expect(body.history[19].version).toBe(24);
+    const histList = (hist.payload as { data: { history: Array<{ version: number }> } }).data.history;
+    expect(histList.length).toBe(20);
+    expect(histList[0].version).toBe(7);
+    expect(histList[19].version).toBe(26);
     void p;
   });
 });
@@ -232,10 +232,10 @@ describe("T15 restore creates a new version", () => {
     t.save(id, 1, sheetWith({ now: "first" })); // v2
     t.save(id, 2, sheetWith({ now: "second" })); // v3
     ctx.store.setReadTime("Claude", id, Date.now() - 61 * 60 * 1000); // expire the auto-read from the save
-    const r = t.restore(id, 1, 3);
+    const r = t.restore(id, 2, 3);
     expect(r.code).toBe("E_READ_FIRST"); // stale read is rejected for restore too
     t.read({ project: id });
-    const r2 = t.restore(id, 1, 3);
+    const r2 = t.restore(id, 2, 3);
     expect(r2.code).toBe("ok");
     const data = (r2.payload as { data: { version: number; sheet: { now: string } } }).data;
     expect(data.version).toBe(4);
@@ -268,7 +268,7 @@ describe("T16 handoff counter matches 6.3 (Claude -> Grok Bot -> Claude)", () =>
     const counters = (ctx.store.counters7d() as Record<string, number>);
     expect(counters.handoffs).toBe(2);
     expect(counters.saves).toBe(3);
-    expect(counters.reads).toBe(4); // create also records a read but not a read_project call
+    expect(counters.reads).toBe(3); // only explicit read_project calls count (3 in this sequence)
     // same-author save must not count
     c.save(id, 4, sheetWith({ now: "claude3" }));
     expect((ctx.store.counters7d() as Record<string, number>).handoffs).toBe(2);

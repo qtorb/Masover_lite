@@ -124,7 +124,7 @@ Known open doubt (D1): whether Grok Bot completes dynamic client registration ag
 
 ## 9. Backup (daily copy, 7 kept, same user, nothing else on the server changes)
 
-Requires the `sqlite3` binary (usually package `sqlite3`; if installing it would change anything about the existing service, STOP and report).
+No packages are installed on the server. The backup runs `/opt/fitxa/build/scripts/backup.mjs` (Node + better-sqlite3 `.backup()`), already part of the build.
 
 ```bash
 install -m 644 /opt/fitxa/deploy/fitxa-backup.service /etc/systemd/system/fitxa-backup.service

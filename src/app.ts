@@ -87,11 +87,20 @@ export function createApp(deps: AppDeps): Express {
       const author = (req as Request & { fitxaAuthor?: string }).fitxaAuthor ?? "";
       try {
         const sessionId = req.headers["mcp-session-id"] as string | undefined;
+        // A6 (MQ1-2): a session belongs to the author that created it. Another
+        // token must not reuse it. Unknown session + session header -> fresh handling.
+        if (sessionId) {
+          const owner = registry.authorOf(sessionId);
+          if (owner !== undefined && owner !== author) {
+            res.status(401).json({ error: "unauthorized" });
+            return;
+          }
+        }
         let transport = registry.get(sessionId);
         if (!transport) {
           transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: () => registry.newId(),
-            onsessioninitialized: (id: string) => registry.add(id, transport!)
+            onsessioninitialized: (id: string) => registry.add(id, transport!, author)
           });
           const mcp = createMcpServer(deps.store, deps.cfg, author);
           await mcp.connect(transport);

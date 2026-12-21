@@ -162,6 +162,10 @@ export class Store {
   // ---------- logging ----------
 
   logCall(opts: CallOpts, tool: string, result: string): void {
+    // A rate-limited call is refused, not made: it must not count toward the
+    // 300/hour window (5.4 "Limits"). The E_RATE refusal itself is visible to
+    // the caller; tests verify it via the tool result.
+    if (result === "E_RATE") return;
     this.db
       .prepare(
         "INSERT INTO calls (ts, author, tool, project_id, result) VALUES (?, ?, ?, ?, ?)"

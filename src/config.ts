@@ -8,13 +8,11 @@ export interface FitxaConfig {
     from: string;
   };
   baseUrl: string;
-  bind: string;
-  port: number;
+  socketPath: string;
   dbPath: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): FitxaConfig {
-  const port = Number(env.FITXA_PORT ?? "8790");
   return {
     ownerEmail: (env.OWNER_EMAIL ?? "").trim().toLowerCase(),
     smtp: {
@@ -25,8 +23,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): FitxaConfig {
       from: env.MAIL_FROM ?? env.SMTP_USER ?? ""
     },
     baseUrl: (env.FITXA_BASE_URL ?? "https://fitxa.masover.tech").replace(/\/+$/, ""),
-    bind: env.FITXA_BIND ?? "127.0.0.1",
-    port,
+    socketPath: env.FITXA_SOCKET || "/run/fitxa/fitxa.sock",
     dbPath: env.FITXA_DB ?? "/var/lib/fitxa/fitxa.db"
   };
 }

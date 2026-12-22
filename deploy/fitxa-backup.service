@@ -19,4 +19,4 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 EnvironmentFile=/etc/fitxa/fitxa.env
-ExecStart=/usr/bin/node /opt/fitxa/build/scripts/backup.mjs
+ExecStart=/opt/fitxa/node/bin/node /opt/fitxa/build/scripts/backup.mjs

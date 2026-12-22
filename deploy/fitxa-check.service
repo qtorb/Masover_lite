@@ -1,0 +1,25 @@
+[Unit]
+Description=Fitxa isolation check (same limits as fitxa.service)
+
+[Service]
+Type=oneshot
+User=fitxa
+Group=fitxa
+EnvironmentFile=/etc/fitxa/fitxa.env
+EnvironmentFile=/etc/fitxa/check.env
+ExecStart=/opt/fitxa/node/bin/node /opt/fitxa/build/scripts/check-isolation.mjs
+MemoryMax=200M
+CPUQuota=25%
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/fitxa
+PrivateTmp=yes
+ProtectHome=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+UMask=0077
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes

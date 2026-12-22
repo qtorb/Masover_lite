@@ -395,51 +395,6 @@ describe("A6 session author", () => {
   });
 });
 
-// ---- T24: real app listens on 127.0.0.1 only ----
-describe("T24 loopback bind", () => {
-  it("accepts on 127.0.0.1 and refuses the machine's other addresses", async () => {
-    const addr = server.address() as { port: number };
-    // The listening socket is bound to loopback.
-    expect((server.address() as net.AddressInfo).address).toBe("127.0.0.1");
-    // A real connection to 127.0.0.1 succeeds.
-    const r = await fetch(`http://127.0.0.1:${addr.port}/healthz`);
-    expect(r.status).toBe(200);
-    // Connections to the machine's other addresses are refused.
-    const os = await import("node:os");
-    const others: string[] = [];
-    for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
-      for (const a of addrs ?? []) {
-        if (a.family === "IPv4" && a.address !== "127.0.0.1" && a.address !== "0.0.0.0") {
-          others.push(a.address);
-        }
-        void name;
-      }
-    }
-    for (const ip of others) {
-      const ok = await new Promise<boolean>((resolve) => {
-        const sock = net.connect(addr.port, ip, 200);
-        sock.on("connect", () => {
-          sock.destroy();
-          resolve(true);
-        });
-        sock.on("error", () => resolve(false));
-        setTimeout(() => {
-          sock.destroy();
-          resolve(false);
-        }, 1500);
-      });
-      expect(ok, `port ${addr.port} reachable on non-loopback ${ip}`).toBe(false);
-    }
-    // Config default binds to loopback; index.ts passes cfg.bind to listen().
-    const cfgMod = await import("../src/config.js");
-    expect(cfgMod.loadConfig({}).bind).toBe("127.0.0.1");
-    const fs = await import("node:fs");
-    const idx = fs.readFileSync("src/index.ts", "utf8");
-    expect(idx).toContain("app.listen(cfg.port, cfg.bind");
-    expect(idx).not.toContain("0.0.0.0");
-  });
-});
-
 // ---- T25: systemd unit contains every line required by 4b ----
 const HARDENING = [
   "ProtectHome=yes",
@@ -452,6 +407,7 @@ const HARDENING = [
   "ProtectKernelModules=yes",
   "ProtectControlGroups=yes"
 ];
+const NODE = "/opt/fitxa/node/bin/node";
 describe("T25 systemd unit", () => {
   it("has all isolation directives", async () => {
     const fs = await import("node:fs");
@@ -465,17 +421,44 @@ describe("T25 systemd unit", () => {
       "ProtectSystem=strict",
       "ReadWritePaths=/var/lib/fitxa",
       "PrivateTmp=yes",
-      ...HARDENING
+      ...HARDENING,
+      // MQ1-4 2.1
+      `ExecStart=${NODE} /opt/fitxa/build/index.js`,
+      "RuntimeDirectory=fitxa",
+      "RuntimeDirectoryMode=0755",
+      "Requires=fitxa-nft.service"
     ]) {
       expect(unit.split("\n")).toContain(line);
     }
   });
-  it("backup unit has the same hardening (MQ1-3 section 4)", async () => {
+  it("starts after the nftables table", async () => {
     const fs = await import("node:fs");
-    const unit = fs.readFileSync("deploy/fitxa-backup.service", "utf8").split("\n");
-    for (const line of [...HARDENING, "ProtectSystem=strict", "ReadWritePaths=/var/lib/fitxa"]) {
-      expect(unit).toContain(line);
-    }
+    const unit = fs.readFileSync("deploy/fitxa.service", "utf8");
+    expect(unit).toMatch(/^After=.*\bfitxa-nft\.service\b/m);
+  });
+  for (const [name, script] of [["fitxa-backup", "backup"], ["fitxa-check", "check-isolation"]]) {
+    it(`${name}.service has the same hardening and Fitxa's own Node`, async () => {
+      const fs = await import("node:fs");
+      const unit = fs.readFileSync(`deploy/${name}.service`, "utf8").split("\n");
+      for (const line of [
+        ...HARDENING,
+        "User=fitxa",
+        "ProtectSystem=strict",
+        "ReadWritePaths=/var/lib/fitxa",
+        `ExecStart=${NODE} /opt/fitxa/build/scripts/${script}.mjs`
+      ]) {
+        expect(unit).toContain(line);
+      }
+      expect(fs.existsSync(`scripts/${script}.mjs`)).toBe(true);
+    });
+  }
+  it("the isolation template has exactly its lines (MQ1-4 2.2, ROS-58)", async () => {
+    const fs = await import("node:fs");
+    expect(fs.readFileSync("deploy/isolation.conf.template", "utf8")).toBe(
+      "[Service]\nIPAddressDeny=any\nIPAddressAllow=__DNS_ADDRESSES__ __SMTP_ADDRESSES__\n" +
+        "TemporaryFileSystem=/srv /var/lib /opt\nBindPaths=/var/lib/fitxa\nBindReadOnlyPaths=/opt/fitxa\n" +
+        "InaccessiblePaths=__PRIVATE_PATHS__\n"
+    );
   });
   it("backup unit runs node, not sqlite3 (A7)", async () => {
     const fs = await import("node:fs");
@@ -487,6 +470,7 @@ describe("T25 systemd unit", () => {
 });
 
 // ---- T20: no AI (R1). Dependency list + real source scan. ----
+const CHECK_SCRIPT = "scripts/check-isolation.mjs";
 describe("T20 no AI, no outgoing network except SMTP", () => {
   it("dependency list contains no AI/LLM package", async () => {
     const fs = await import("node:fs");
@@ -524,6 +508,12 @@ describe("T20 no AI, no outgoing network except SMTP", () => {
     const outbound = /\b(fetch\s*\(|https?\.request\s*\(|https?\.get\s*\(|new\s+WebSocket\b|\baxios\b|\bgot\s*\(|node-fetch|\bundici\b|\bdgram\b|\bnode:tls\b|\btls\.connect\b|\bdns\.lookup|\bdns\.resolve|createConnection\s*\()/;
     for (const f of files) {
       const src = fs.readFileSync(f, "utf8");
+      // MQ1-4 1.3: the operator's isolation check opens test connections by
+      // design. The server never imports it (T32), and it uses no other primitive.
+      if (f === CHECK_SCRIPT) {
+        expect(src, f).not.toMatch(/\bfetch\s*\(|node:(https?|tls|dgram|dns|http2)|nodemailer/);
+        continue;
+      }
       if (f === "src/mailer.ts") {
         // The one allowed exception: nodemailer configured with SMTP host/port.
         expect(src).toContain("nodemailer");
@@ -536,7 +526,7 @@ describe("T20 no AI, no outgoing network except SMTP", () => {
     }
     // net.connect / net.createConnection appear nowhere in src/scripts either
     // (the server only LISTENS via express/http inside node_modules).
-    for (const f of files) {
+    for (const f of files.filter((x) => x !== CHECK_SCRIPT)) {
       expect(fs.readFileSync(f, "utf8"), f).not.toMatch(/\bnet\.connect\b/);
     }
   });
@@ -781,7 +771,7 @@ describe("T32 tools and imports", () => {
     const names = (await call("tools/list")).result!.tools!.map((t) => t.name).sort();
     expect(names).toEqual(["create_project", "read_project", "restore_version", "save_project", "set_context"]);
   });
-  it("src/ imports no child_process, dgram or net, and fs only in the store", async () => {
+  it("src/ imports no child_process, dgram or net, and fs only in the store and index.ts", async () => {
     const fs = await import("node:fs");
     const files = (fs.readdirSync("src", { recursive: true }) as string[]).filter((f) => f.endsWith(".ts"));
     expect(files.length).toBeGreaterThan(5);
@@ -791,8 +781,15 @@ describe("T32 tools and imports", () => {
       const mods = [...fs.readFileSync(`src/${f}`, "utf8").matchAll(imports)].map((m) => m[1].replace(/^node:/, ""));
       for (const m of mods) {
         expect(["child_process", "dgram", "net"], `${f} imports ${m}`).not.toContain(m);
-        if (f !== "store.ts") expect(["fs", "fs/promises"], `${f} imports ${m}`).not.toContain(m);
+        expect(m, f).not.toContain("check-isolation");
+        // index.ts: the socket file only (MQ1-4 1.2)
+        if (f !== "store.ts" && f !== "index.ts") expect(["fs", "fs/promises"], `${f} imports ${m}`).not.toContain(m);
       }
+    }
+    const index = fs.readFileSync("src/index.ts", "utf8");
+    expect(index).toContain('import { chmodSync, lstatSync, rmSync } from "node:fs";');
+    for (const call of index.match(/\b(?:chmodSync|lstatSync|rmSync)\([^,)]*/g) ?? []) {
+      expect(call).toMatch(/\(cfg\.socketPath$/);
     }
   });
 });

@@ -1,12 +1,13 @@
 [Unit]
 Description=Fitxa MCP server (state sheets)
-After=network.target
+Requires=fitxa-nft.service
+After=network.target fitxa-nft.service
 
 [Service]
 Type=simple
 User=fitxa
 Group=fitxa
-ExecStart=/usr/bin/node /opt/fitxa/build/index.js
+ExecStart=/opt/fitxa/node/bin/node /opt/fitxa/build/index.js
 WorkingDirectory=/opt/fitxa
 EnvironmentFile=/etc/fitxa/fitxa.env
 Restart=on-failure
@@ -16,6 +17,8 @@ CPUQuota=25%
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/fitxa
+RuntimeDirectory=fitxa
+RuntimeDirectoryMode=0755
 PrivateTmp=yes
 ProtectHome=yes
 PrivateDevices=yes

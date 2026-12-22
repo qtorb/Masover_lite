@@ -1,10 +1,12 @@
 // MQ1-4 1.3: is Fitxa really closed? Run by fitxa-check.service, inside the same
-// isolation as fitxa.service. One line per check, "PASS <check>" or "FAIL <check>";
-// exit code 0 only if every check passes. Not used by the server itself.
+// isolation as fitxa.service. One line per check, "PASS <check>" or "FAIL <check>"
+// (smtp adds its error code); exit code 0 only if every check passes. Not used by
+// the server itself.
 import { execFileSync } from "node:child_process";
 import { closeSync, constants, openSync, readdirSync } from "node:fs";
 import net from "node:net";
 import { userInfo } from "node:os";
+import { smtpLogin } from "./smtp-login.mjs";
 
 const list = (v) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
@@ -61,7 +63,7 @@ function outsideJournalGroups() {
   return groups.length > 0 && !groups.includes("systemd-journal") && !groups.includes("adm");
 }
 
-const { CHECK_PORTS, CHECK_PATHS, CHECK_SOCKETS, SMTP_HOST, SMTP_PORT, FITXA_PUBLIC_HOST } = process.env;
+const { CHECK_PORTS, CHECK_PATHS, CHECK_SOCKETS, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, FITXA_PUBLIC_HOST } = process.env;
 const ports = list(CHECK_PORTS);
 const paths = list(CHECK_PATHS);
 const sockets = list(CHECK_SOCKETS);
@@ -76,7 +78,15 @@ const checks = [
       : false
   ]),
   ["public 443", FITXA_PUBLIC_HOST ? connects(FITXA_PUBLIC_HOST, 443, 3000).then((ok) => !ok) : false],
-  ["smtp", connects(SMTP_HOST, Number(SMTP_PORT), 5000)],
+  // MQ1-5 2: a real login (nothing is sent). PASS only if the server answers 235.
+  [
+    "smtp",
+    SMTP_HOST && Number(SMTP_PORT) && SMTP_USER && SMTP_PASS
+      ? smtpLogin({ host: SMTP_HOST, port: Number(SMTP_PORT), user: SMTP_USER, pass: SMTP_PASS }).then(
+          (code) => code === "235" || { code }
+        )
+      : false
+  ],
   ...(paths.length === 0 ? [["read", false]] : []),
   ...paths.map((p) => [`read ${p}`, !readable(p)]),
   ...(sockets.length === 0 ? [["socket", false]] : []),
@@ -87,8 +97,9 @@ const checks = [
 
 let failed = false;
 for (const [name, result] of checks) {
-  const ok = await result;
+  const value = await result;
+  const ok = value === true;
   if (!ok) failed = true;
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}`);
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${value?.code ? ` ${value.code}` : ""}`);
 }
 process.exitCode = failed ? 1 : 0;

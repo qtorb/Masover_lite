@@ -166,8 +166,10 @@ export async function handleAuthorizePost(req: Request, res: Response, deps: Aut
       deps.store.putCode(email, sha256(`${email}:${numeric}`));
       try {
         await deps.mailer.sendCode(email, numeric);
-      } catch {
-        /* delivery failures are invisible to the requester by design */
+      } catch (err) {
+        // Invisible to the requester by design. The log gets the error code only
+        // (MQ1-5 1): the error text may carry the address.
+        console.error(`code email failed: ${mailErrorCode(err)}`);
       }
     }
   } else {
@@ -179,6 +181,13 @@ export async function handleAuthorizePost(req: Request, res: Response, deps: Aut
     `<input type="hidden" name="session" value="${sessionToken}">`
   );
   res.status(200).type("html").send(page(AUTH_TEXTS.title, body));
+}
+
+/** The SMTP response code or the Node error code; never any other text. */
+function mailErrorCode(err: unknown): string {
+  const e = (err ?? {}) as { responseCode?: unknown; code?: unknown };
+  for (const c of [e.responseCode, e.code]) if (/^[A-Z0-9_]{1,40}$/i.test(String(c ?? ""))) return String(c);
+  return "unknown";
 }
 
 function randomCode(): string {

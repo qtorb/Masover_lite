@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import * as net from "node:net";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import type { Server } from "node:http";
 import type { TestCtx } from "./helpers.js";
@@ -471,6 +471,7 @@ describe("T25 systemd unit", () => {
 
 // ---- T20: no AI (R1). Dependency list + real source scan. ----
 const CHECK_SCRIPT = "scripts/check-isolation.mjs";
+const LOGIN_SCRIPT = "scripts/smtp-login.mjs";
 describe("T20 no AI, no outgoing network except SMTP", () => {
   it("dependency list contains no AI/LLM package", async () => {
     const fs = await import("node:fs");
@@ -514,6 +515,12 @@ describe("T20 no AI, no outgoing network except SMTP", () => {
         expect(src, f).not.toMatch(/\bfetch\s*\(|node:(https?|tls|dgram|dns|http2)|nodemailer/);
         continue;
       }
+      // MQ1-5 2: the SMTP login of that check. TLS to SMTP_HOST, nothing else, and
+      // no command that could send a message.
+      if (f === LOGIN_SCRIPT) {
+        expect(src, f).not.toMatch(/\bfetch\s*\(|node:(https?|dgram|dns|http2)|nodemailer|MAIL FROM|RCPT TO|rejectUnauthorized/i);
+        continue;
+      }
       if (f === "src/mailer.ts") {
         // The one allowed exception: nodemailer configured with SMTP host/port.
         expect(src).toContain("nodemailer");
@@ -526,7 +533,7 @@ describe("T20 no AI, no outgoing network except SMTP", () => {
     }
     // net.connect / net.createConnection appear nowhere in src/scripts either
     // (the server only LISTENS via express/http inside node_modules).
-    for (const f of files.filter((x) => x !== CHECK_SCRIPT)) {
+    for (const f of files.filter((x) => x !== CHECK_SCRIPT && x !== LOGIN_SCRIPT)) {
       expect(fs.readFileSync(f, "utf8"), f).not.toMatch(/\bnet\.connect\b/);
     }
   });
@@ -781,7 +788,7 @@ describe("T32 tools and imports", () => {
       const mods = [...fs.readFileSync(`src/${f}`, "utf8").matchAll(imports)].map((m) => m[1].replace(/^node:/, ""));
       for (const m of mods) {
         expect(["child_process", "dgram", "net"], `${f} imports ${m}`).not.toContain(m);
-        expect(m, f).not.toContain("check-isolation");
+        expect(m, f).not.toMatch(/check-isolation|smtp-login/);
         // index.ts: the socket file only (MQ1-4 1.2)
         if (f !== "store.ts" && f !== "index.ts") expect(["fs", "fs/promises"], `${f} imports ${m}`).not.toContain(m);
       }
@@ -791,5 +798,52 @@ describe("T32 tools and imports", () => {
     for (const call of index.match(/\b(?:chmodSync|lstatSync|rmSync)\([^,)]*/g) ?? []) {
       expect(call).toMatch(/\(cfg\.socketPath$/);
     }
+  });
+});
+
+// ---- T34: a code email that fails leaves its error code in the log, and nothing else ----
+describe("T34 failed code email", () => {
+  const failures: [string, unknown, string][] = [
+    ["SMTP reply", Object.assign(new Error(`535 refused for ${OWNER}`), { code: "EAUTH", responseCode: 535 }), "535"],
+    ["Node error", Object.assign(new Error(`connect failed ${OWNER}`), { code: "ECONNREFUSED" }), "ECONNREFUSED"],
+    ["unsafe code", Object.assign(new Error("x"), { code: `bad ${OWNER}` }), "unknown"],
+    ["not an error object", undefined, "unknown"]
+  ];
+  it.each(failures)("%s: one line on stderr, no address, same page", async (_name, failure, code) => {
+    const clientId = (await register([CLAUDE_REDIRECT])).body.client_id!;
+    const q = new URLSearchParams({
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: CLAUDE_REDIRECT,
+      state: "s",
+      code_challenge: pkce().challenge,
+      code_challenge_method: "S256"
+    });
+    const ask = async () => {
+      const res = await fetch(`${base}/authorize?${q}`, { method: "POST", body: new URLSearchParams({ email: OWNER }) });
+      // The session id is random on every page; everything else must match.
+      return { status: res.status, text: (await res.text()).replace(/name="session" value="[^"]*"/, "") };
+    };
+    let numeric = "";
+    const send = vi.spyOn(ctx.mailer, "sendCode").mockImplementation(async (_to: string, c: string) => {
+      numeric = c;
+      throw failure;
+    });
+    const written: string[] = [];
+    const err = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void written.push(a.join(" ")));
+    let page;
+    try {
+      page = await ask();
+    } finally {
+      err.mockRestore();
+      send.mockRestore();
+    }
+    expect(written).toEqual([`code email failed: ${code}`]);
+    expect(written.join("")).not.toContain("@");
+    expect(numeric).toMatch(/^\d{6}$/);
+    expect(written.join("")).not.toContain(numeric);
+    // The same page as when the email goes out.
+    expect(page).toEqual(await ask());
+    expect(page.status).toBe(200);
   });
 });

@@ -25,7 +25,7 @@ Record both values in the deploy log before proceeding.
 ## 1. Manual steps (done by Albert or M-B1, not by the Fitxa code)
 
 1. **DNS record**: create `fitxa.masover.tech` (A / AAAA) pointing to this server. Wait until `getent hosts fitxa.masover.tech` resolves.
-2. **SMTP credential**: on the mail service the server already uses, create a **separate** SMTP account used only for Fitxa (sender address + password). Never reuse an existing mailbox credential.
+2. **SMTP credential**: on the mail service the server already uses, sender address + password. The Fitxa may use the mail account the server already uses to send its sign-in codes (advisor decision, 2026-12-22). Copy the values server to server; never print them.
 3. Confirm with RosmarOps that these steps were approved (ROS-57).
 
 ## 2. System user and folders (isolated from the existing service)
@@ -89,8 +89,8 @@ chmod -R a+rX,go-w /opt/fitxa
 install -m 640 -o root -g fitxa /opt/fitxa/.env.example /etc/fitxa/fitxa.env
 # then edit /etc/fitxa/fitxa.env and fill real values (never commit them):
 #   OWNER_EMAIL=<Albert's owner email>
-#   SMTP_HOST=<mail host>  SMTP_PORT=<port>  SMTP_USER=<fitxa-only account>  SMTP_PASS=<password>
-#   MAIL_FROM=<fitxa sender address>
+#   SMTP_HOST=<mail host>  SMTP_PORT=<port>  SMTP_USER=<account>  SMTP_PASS=<password>
+#   MAIL_FROM=<sender address of that account>
 #   FITXA_BASE_URL=https://fitxa.masover.tech
 #   FITXA_SOCKET=/run/fitxa/fitxa.sock   FITXA_DB=/var/lib/fitxa/fitxa.db
 chown root:fitxa /etc/fitxa/fitxa.env && chmod 640 /etc/fitxa/fitxa.env
@@ -157,13 +157,16 @@ Then the Unix sockets. An IP filter does not close them:
 ```bash
 ss -xlp                                   # every listening Unix socket, with its process
 ss -xlpH | awk '$5 ~ /^@/'                 # abstract sockets (they start with @)
+find /run /tmp -type s 2>/dev/null         # every socket file, also those that ss does not show
 ```
+
+Some services have their own network namespace; their sockets do not show in `ss -xlp`. Add every socket of the other service that `find` shows to the list below.
 
 - If any abstract socket belongs to the other service or its database → **STOP and report** which one: it has no path and this filter cannot close it.
 - Write the path of every other socket of the other service and of its database, one per line, in a second file:
 
 ```bash
-SOCKET_LIST=/root/fitxa-private-sockets.txt      # the operator writes this file, from the output above
+SOCKET_LIST=/root/fitxa-private-sockets.txt      # the operator writes this file, from the outputs of ss and find above
 xargs -r ls -ld < "$SOCKET_LIST"                 # as root, every one must exist and be a socket (first letter "s")
 test -s "$SOCKET_LIST" || echo "EMPTY: STOP"
 ```
@@ -204,7 +207,7 @@ systemctl start fitxa-check.service; echo "result: $?"       # must be 0
 journalctl -u fitxa-check.service -n 100 --no-pager
 ```
 
-Every line must be `PASS` and the unit must end with success. Otherwise → **STOP and report**. It also covers the other service's Unix sockets, the groups of fitxa, and that fitxa reads nothing from `journalctl -u caddy`. As root, `journalctl -u caddy -n 1` must show a line; if not, that last check proves nothing: report it.
+Every line must be `PASS` and the unit must end with success. Otherwise → **STOP and report**. The `smtp` line is a real login that sends nothing: `FAIL smtp 535` means that the mail server refused the user or the password. The check also covers the other service's Unix sockets, the groups of fitxa, and that fitxa reads nothing from `journalctl -u caddy`. As root, `journalctl -u caddy -n 1` must show a line; if not, that last check proves nothing: report it.
 
 The check and Fitxa must carry the same filter. Both read the same file, and this must print `same filter`:
 

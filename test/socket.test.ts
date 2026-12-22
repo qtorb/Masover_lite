@@ -1,9 +1,10 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as tls from "node:tls";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let dir: string;
@@ -122,9 +123,112 @@ async function listener(path?: string): Promise<{ port: number; close: () => voi
   return { port: path ? 0 : (s.address() as net.AddressInfo).port, close: () => s.close() };
 }
 
+const SMTP_USER = "sender@example.test";
+const SMTP_PASS = "p4ss-of-the-test";
+/** A fake mail server with a certificate made for this run. AUTH answers `answer`. */
+async function smtpServer(answer: string, opts: { implicit?: boolean; mechs?: string } = {}) {
+  const keyFile = join(dir, "key.pem");
+  const ca = join(dir, "cert.pem");
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=localhost",
+      "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", keyFile, "-out", ca],
+    { stdio: "ignore" }
+  );
+  const secureContext = tls.createSecureContext({ key: readFileSync(keyFile), cert: readFileSync(ca) });
+  const got: string[] = []; // every line received, "tls " in front if it came encrypted
+  const talk = (sock: net.Socket, secure: boolean) => {
+    let buffer = "";
+    let login = 0;
+    sock.on("error", () => undefined);
+    sock.on("data", (d) => {
+      buffer += d;
+      let i;
+      while ((i = buffer.indexOf("\r\n")) >= 0) {
+        const line = buffer.slice(0, i);
+        buffer = buffer.slice(i + 2);
+        got.push((secure ? "tls " : "") + line);
+        if (login > 0) sock.write(++login === 3 ? `${answer} x\r\n` : "334 UGFzc3dvcmQ6\r\n");
+        else if (line.startsWith("EHLO")) sock.write(`250-fake\r\n250 ${secure ? `AUTH ${opts.mechs ?? "PLAIN LOGIN"}` : "STARTTLS"}\r\n`);
+        else if (line === "STARTTLS") {
+          sock.removeAllListeners("data");
+          sock.write("220 go\r\n");
+          talk(new tls.TLSSocket(sock, { isServer: true, secureContext }), true);
+        } else if (line === "AUTH LOGIN") {
+          login = 1;
+          sock.write("334 VXNlcm5hbWU6\r\n");
+        } else if (line.startsWith("AUTH PLAIN")) sock.write(`${answer} x\r\n`);
+        else if (line === "QUIT") sock.end("221 bye\r\n");
+        else sock.write("500 no\r\n");
+        if (login === 3) login = 0;
+      }
+    });
+  };
+  const s = net.createServer((c) => {
+    const sock = opts.implicit ? new tls.TLSSocket(c, { isServer: true, secureContext }) : c;
+    talk(sock, Boolean(opts.implicit));
+    sock.write("220 fake\r\n");
+  });
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  return { port: (s.address() as net.AddressInfo).port, ca, got, close: () => s.close() };
+}
+const PLAIN = `AUTH PLAIN ${Buffer.from(`\0${SMTP_USER}\0${SMTP_PASS}`).toString("base64")}`;
+const smtpEnv = (smtp: { port: number; ca?: string }) => ({
+  SMTP_HOST: "127.0.0.1",
+  SMTP_PORT: `${smtp.port}`,
+  SMTP_USER,
+  SMTP_PASS,
+  ...(smtp.ca ? { NODE_EXTRA_CA_CERTS: smtp.ca } : {})
+});
+const smtpLine = (r: { lines: string[] }) => r.lines.filter((l) => l.includes("smtp"));
+
 describe("T33 isolation check script", () => {
-  it("everything closed and SMTP open -> all PASS, exit 0", async () => {
-    const smtp = await listener();
+  it("smtp: 235 -> PASS, 535 -> FAIL smtp 535; login under TLS, then QUIT, nothing else", async () => {
+    for (const [answer, line] of [["235", "PASS smtp"], ["535", "FAIL smtp 535"]]) {
+      const smtp = await smtpServer(answer);
+      const r = await runCheck(smtpEnv(smtp));
+      smtp.close();
+      expect(smtpLine(r)).toEqual([line]);
+      expect(smtp.got).toEqual(["EHLO fitxa", "STARTTLS", "tls EHLO fitxa", `tls ${PLAIN}`, "tls QUIT"]);
+      expect(r.stderr).toBe("");
+      expect(r.lines.join()).not.toMatch(/@|p4ss/);
+    }
+  });
+
+  it("smtp: TLS from the first byte (port 465), and AUTH LOGIN", async () => {
+    // The port decides in the script; a test cannot open 465, so it calls the login itself.
+    const run = (port: number, ca: string) =>
+      new Promise<string>((resolve) => {
+        const code = `import { smtpLogin } from "./scripts/smtp-login.mjs";
+          console.log(await smtpLogin({ host: "127.0.0.1", port: ${port}, user: "${SMTP_USER}", pass: "${SMTP_PASS}", secure: true }));`;
+        const p = spawn(process.execPath, ["--input-type=module", "-e", code], { env: { NODE_EXTRA_CA_CERTS: ca } });
+        let out = "";
+        p.stdout.on("data", (d) => (out += d));
+        p.on("close", () => resolve(out.trim()));
+      });
+    for (const answer of ["235", "535"]) {
+      const plain = await smtpServer(answer, { implicit: true });
+      expect(await run(plain.port, plain.ca)).toBe(answer);
+      plain.close();
+      expect(plain.got).toEqual(["tls EHLO fitxa", `tls ${PLAIN}`, "tls QUIT"]);
+      const login = await smtpServer(answer, { implicit: true, mechs: "LOGIN" });
+      expect(await run(login.port, login.ca)).toBe(answer);
+      login.close();
+      const b64 = (s: string) => Buffer.from(s).toString("base64");
+      expect(login.got).toEqual(["tls EHLO fitxa", "tls AUTH LOGIN", `tls ${b64(SMTP_USER)}`, `tls ${b64(SMTP_PASS)}`, "tls QUIT"]);
+    }
+  });
+
+  it("smtp: a certificate that is not trusted -> FAIL, and the password is never sent", async () => {
+    const smtp = await smtpServer("235");
+    const r = await runCheck(smtpEnv({ port: smtp.port }));
+    smtp.close();
+    expect(smtpLine(r)).toEqual(["FAIL smtp DEPTH_ZERO_SELF_SIGNED_CERT"]);
+    expect(smtp.got.join()).not.toContain("AUTH");
+  });
+
+  it("everything closed and SMTP login accepted -> all PASS, exit 0", async () => {
+    const smtp = await smtpServer("235");
     const gone = await listener();
     gone.close();
     const none = join(dir, "no-such-file");
@@ -132,8 +236,7 @@ describe("T33 isolation check script", () => {
       CHECK_PORTS: `${gone.port}`,
       CHECK_PATHS: none,
       CHECK_SOCKETS: `${none}.sock`,
-      SMTP_HOST: "127.0.0.1",
-      SMTP_PORT: `${smtp.port}`,
+      ...smtpEnv(smtp),
       FITXA_PUBLIC_HOST: "127.0.0.1"
     });
     smtp.close();
@@ -167,8 +270,7 @@ describe("T33 isolation check script", () => {
         CHECK_PORTS: `${gone.port}, ${open.port}`,
         CHECK_PATHS: `${file},${folder}`,
         CHECK_SOCKETS: sock,
-        SMTP_HOST: "127.0.0.1",
-        SMTP_PORT: `${gone.port}`,
+        ...smtpEnv(gone),
         FITXA_PUBLIC_HOST: "127.0.0.1"
       },
       { groups: "fitxa systemd-journal", journal: "a line of the journal" }
@@ -182,7 +284,7 @@ describe("T33 isolation check script", () => {
         `PASS local ${gone.port}`,
         `FAIL local ${open.port}`,
         "PASS public 443",
-        "FAIL smtp",
+        "FAIL smtp ECONNREFUSED",
         `FAIL read ${file}`,
         `FAIL read ${folder}`,
         `FAIL socket ${sock}`,

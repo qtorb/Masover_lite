@@ -1,0 +1,21 @@
+# Outgoing network of user "fitxa": only the SMTP server and the DNS resolver.
+# Own table; no rule here applies to any other user. No existing firewall file changes.
+# The placeholders (names between double underscores) are filled on the server (DEPLOY.md, step 4a). Never commit real addresses.
+
+# Empty and recreate our own table, so loading this file twice gives the same result.
+table inet fitxa
+delete table inet fitxa
+
+table inet fitxa {
+	chain output {
+		type filter hook output priority 0; policy accept;
+
+		meta skuid "fitxa" ct state new ip daddr { __SMTP_IPV4__ } tcp dport __SMTP_PORT__ accept
+		meta skuid "fitxa" ct state new ip6 daddr { __SMTP_IPV6__ } tcp dport __SMTP_PORT__ accept
+		meta skuid "fitxa" ct state new ip daddr { __DNS_IPV4__ } udp dport 53 accept
+		meta skuid "fitxa" ct state new ip daddr { __DNS_IPV4__ } tcp dport 53 accept
+		meta skuid "fitxa" ct state new ip6 daddr { __DNS_IPV6__ } udp dport 53 accept
+		meta skuid "fitxa" ct state new ip6 daddr { __DNS_IPV6__ } tcp dport 53 accept
+		meta skuid "fitxa" ct state new drop
+	}
+}

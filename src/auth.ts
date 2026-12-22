@@ -31,6 +31,7 @@ export function authorForRedirects(uris: string[]): string | null {
 const ACCESS_TTL_MS = 60 * 60 * 1000; // 1 hour
 const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const AUTH_CODE_TTL_MS = 60 * 1000; // OAuth authorization code: 60 seconds at most (MQ1-3 2.1)
 const CODE_MAX_ATTEMPTS = 5; // then a new code is needed
 
 function sha256(s: string): string {
@@ -138,7 +139,7 @@ export async function handleAuthorizePost(req: Request, res: Response, deps: Aut
   const f = req.body ?? {};
   const q = (req.query ?? {}) as Record<string, string>;
   const client = q.client_id ? deps.store.getClient(q.client_id) : null;
-  if (!client || !q.redirect_uri || !client.redirect_uris.includes(q.redirect_uri) || q.code_challenge_method !== "S256") {
+  if (!client || !q.redirect_uri || !client.redirect_uris.includes(q.redirect_uri) || q.code_challenge_method !== "S256" || !q.code_challenge) {
     if (q.redirect_uri) deps.logRejectedRedirect(String(q.redirect_uri));
     res.status(400).json({ error: "invalid_request" });
     return;
@@ -156,14 +157,18 @@ export async function handleAuthorizePost(req: Request, res: Response, deps: Aut
   const email = String(f.email ?? "").trim().toLowerCase();
   let sessionToken = "";
   if (email !== "" && email === deps.cfg.ownerEmail) {
-    const numeric = randomCode();
-    deps.store.putCode(email, sha256(`${email}:${numeric}`));
     sessionToken = randomUUID();
     sessions.set(sessionToken, { email, created: Date.now() });
-    try {
-      await deps.mailer.sendCode(email, numeric);
-    } catch {
-      /* delivery failures are invisible to the requester by design */
+    // MQ1-3 2.2: at most 5 code emails per hour. Beyond that: same page, nothing
+    // sent, and the last code already sent keeps working until it expires.
+    if (deps.store.takeCodeEmailSlot(email)) {
+      const numeric = randomCode();
+      deps.store.putCode(email, sha256(`${email}:${numeric}`));
+      try {
+        await deps.mailer.sendCode(email, numeric);
+      } catch {
+        /* delivery failures are invisible to the requester by design */
+      }
     }
   } else {
     sessionToken = randomUUID();
@@ -217,7 +222,7 @@ export function handleAuthorizeVerify(req: Request, res: Response, deps: AuthRou
   // Success: mint an authorization code bound to PKCE + redirect.
   const q = (req.query ?? {}) as Record<string, string>;
   const client = deps.store.getClient(q.client_id);
-  if (!client || !client.redirect_uris.includes(q.redirect_uri)) {
+  if (!client || !client.redirect_uris.includes(q.redirect_uri) || !q.code_challenge) {
     deps.logRejectedRedirect(String(q.redirect_uri ?? ""));
     res.status(400).json({ error: "invalid_request" });
     return;
@@ -263,7 +268,7 @@ export function handleToken(req: Request, res: Response, deps: AuthRouterDeps): 
   if (grant === "authorization_code") {
     const hash = sha256(String(f.code ?? ""));
     const rec = deps.store.takeAuthCode(hash);
-    if (!rec || rec.consumed === 1 || Date.now() - rec.created_at > CODE_TTL_MS) {
+    if (!rec || rec.consumed === 1 || Date.now() - rec.created_at > AUTH_CODE_TTL_MS) {
       res.status(400).json({ error: "invalid_grant" });
       return;
     }

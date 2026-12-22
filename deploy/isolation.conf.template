@@ -1,0 +1,7 @@
+[Service]
+IPAddressDeny=any
+IPAddressAllow=__DNS_ADDRESSES__ __SMTP_ADDRESSES__
+TemporaryFileSystem=/srv /var/lib /opt
+BindPaths=/var/lib/fitxa
+BindReadOnlyPaths=/opt/fitxa
+InaccessiblePaths=__PRIVATE_PATHS__

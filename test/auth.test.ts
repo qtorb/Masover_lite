@@ -4,8 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import type { Server } from "node:http";
 import type { TestCtx } from "./helpers.js";
-import { makeCtx, OWNER, tools as toolsOf } from "./helpers.js";
-import { slugProjectId } from "../src/sheet.js";
+import { makeCtx, OWNER } from "./helpers.js";
 
 let ctx: TestCtx;
 let server: Server;
@@ -442,6 +441,17 @@ describe("T24 loopback bind", () => {
 });
 
 // ---- T25: systemd unit contains every line required by 4b ----
+const HARDENING = [
+  "ProtectHome=yes",
+  "PrivateDevices=yes",
+  "CapabilityBoundingSet=",
+  "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+  "SystemCallFilter=@system-service",
+  "UMask=0077",
+  "ProtectKernelTunables=yes",
+  "ProtectKernelModules=yes",
+  "ProtectControlGroups=yes"
+];
 describe("T25 systemd unit", () => {
   it("has all isolation directives", async () => {
     const fs = await import("node:fs");
@@ -454,8 +464,16 @@ describe("T25 systemd unit", () => {
       "NoNewPrivileges=yes",
       "ProtectSystem=strict",
       "ReadWritePaths=/var/lib/fitxa",
-      "PrivateTmp=yes"
+      "PrivateTmp=yes",
+      ...HARDENING
     ]) {
+      expect(unit.split("\n")).toContain(line);
+    }
+  });
+  it("backup unit has the same hardening (MQ1-3 section 4)", async () => {
+    const fs = await import("node:fs");
+    const unit = fs.readFileSync("deploy/fitxa-backup.service", "utf8").split("\n");
+    for (const line of [...HARDENING, "ProtectSystem=strict", "ReadWritePaths=/var/lib/fitxa"]) {
       expect(unit).toContain(line);
     }
   });
@@ -537,12 +555,18 @@ describe("T21 no secrets in the repository", () => {
       /(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})/;
     // Emails are allowed only on reserved RFC 2606 test domains.
     const realEmail = /[A-Za-z0-9._%+-]+@(?!example\.(com|org|net|test)|localhost)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+    // MQ1-3 5.5: no IPv4 address other than loopback / the local resolver / "any".
+    const ipv4 = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g;
+    const ipv4Allowed = ["127.0.0.1", "127.0.0.53", "0.0.0.0"];
     const offenders: string[] = [];
     for (const f of files) {
       if (skip(f)) continue;
       const content = cp.execSync(`git show :"${f}"`, { encoding: "utf8" });
       if (keyLike.test(content)) offenders.push(`${f}: key-like string`);
       if (realEmail.test(content)) offenders.push(`${f}: real email`);
+      for (const ip of content.match(ipv4) ?? []) {
+        if (!ipv4Allowed.includes(ip)) offenders.push(`${f}: IPv4 address`);
+      }
     }
     expect(offenders).toEqual([]);
     // .env.example exists and every value is empty
@@ -557,51 +581,218 @@ describe("T21 no secrets in the repository", () => {
   });
 });
 
+// ---- MCP over HTTP with a signed-in token ----
+interface McpReply {
+  result?: { isError?: boolean; content?: Array<{ text: string }>; tools?: Array<{ name: string }> };
+}
+async function mcpClient(token: string): Promise<(method: string, params?: unknown) => Promise<McpReply>> {
+  let session = "";
+  let id = 0;
+  const post = async (body: unknown): Promise<string> => {
+    const r = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...(session ? { "mcp-session-id": session } : {})
+      },
+      body: JSON.stringify(body)
+    });
+    session = r.headers.get("mcp-session-id") ?? session;
+    return r.text();
+  };
+  const call = async (method: string, params: unknown = {}): Promise<McpReply> => {
+    const text = await post({ jsonrpc: "2.0", id: ++id, method, params });
+    const line = text.split("\n").find((l) => l.startsWith("data: "));
+    return JSON.parse(line ? line.slice(6) : text) as McpReply;
+  };
+  await call("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "t", version: "1" }
+  });
+  await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+  return call;
+}
+
 // ---- T23: rate limit, 300 calls per hour per author ----
 describe("T23 rate limit E_RATE", () => {
   it("the 301st call in the hour gets E_RATE, another author is unaffected", async () => {
-    const ctx2 = makeCtx();
-    try {
-      const tClaude = toolsOf(ctx2.store, "Claude");
-      const tGrok = toolsOf(ctx2.store, "Grok Bot");
-      // create_project is call #1 of this author's hour.
-      const created = tClaude.create(slugProjectId("rate limit project"));
-      expect(created.code).toBe("ok");
-      // 1 create + 149 reads + 150 saves = exactly 300 real calls in this hour.
-      const id0 = slugProjectId("rate limit project");
-      // Rule b (fresh read of the CURRENT version) is checked before rule c
-      // (MQ1-2 B3), so every save re-reads first: one read + one save per loop.
-      // create_project already records a fresh read of version 1, so iteration 0
-      // needs no extra read: 1 create + 149 reads + 150 saves = 300 calls.
-      const id = id0;
-      let version = 1;
-      const okCodes: string[] = [];
-      for (let i = 0; i < 150; i++) {
-        if (i > 0) expect(tClaude.read({ project: id }).code).toBe("ok");
-        const r = tClaude.save(id, version, { goal: "rate", now: "" });
-        okCodes.push(r.code);
-        if (r.code === "ok") version += 1; else break;
+    const cReg = await register([CLAUDE_REDIRECT]);
+    const gReg = await register(GROK_PAIR);
+    const claude = await mcpClient((await signIn(cReg.body.client_id!, CLAUDE_REDIRECT)).access);
+    const grok = await mcpClient((await signIn(gReg.body.client_id!, GROK_PAIR[0])).access);
+    const read = { name: "read_project", arguments: {} };
+    for (let i = 1; i <= 300; i++) {
+      const r = await claude("tools/call", read);
+      expect(r.result?.isError, `call ${i}`).toBe(false);
+    }
+    const r301 = await claude("tools/call", read);
+    expect(r301.result?.isError).toBe(true);
+    expect(r301.result?.content?.[0].text).toContain("E_RATE");
+    expect(r301.result?.content?.[0].text).toContain("Too many calls. Try again in a few minutes.");
+    // Per-author limit: Grok Bot still works.
+    expect((await grok("tools/call", read)).result?.isError).toBe(false);
+  });
+});
+
+// ---- T26-T29: the authorization code at /token ----
+async function freshCode(): Promise<{ clientId: string; code: string; verifier: string }> {
+  const clientId = (await register([CLAUDE_REDIRECT, "https://claude.com/api/mcp/auth_callback"])).body.client_id!;
+  const { location, verifier } = await browserSignIn(clientId, CLAUDE_REDIRECT);
+  return { clientId, code: location.searchParams.get("code")!, verifier };
+}
+async function exchange(
+  c: { clientId: string; code: string; verifier: string },
+  over: Record<string, string | undefined> = {}
+): Promise<{ status: number; error?: string; access_token?: string }> {
+  const fields: Record<string, string | undefined> = {
+    grant_type: "authorization_code",
+    code: c.code,
+    redirect_uri: CLAUDE_REDIRECT,
+    client_id: c.clientId,
+    code_verifier: c.verifier,
+    ...over
+  };
+  const sent = Object.entries(fields).filter((e): e is [string, string] => e[1] !== undefined);
+  const r = await fetch(`${base}/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(sent).toString()
+  });
+  return { status: r.status, ...((await r.json()) as { error?: string; access_token?: string }) };
+}
+function ageRows(table: "auth_codes" | "code_emails", column: string, ms: number): void {
+  (ctx.store as unknown as { db: { prepare(q: string): { run(n: number): unknown } } }).db
+    .prepare(`UPDATE ${table} SET ${column} = ${column} - ?`)
+    .run(ms);
+}
+
+describe("T26 PKCE at /token", () => {
+  it("wrong code_verifier -> invalid_grant", async () => {
+    const r = await exchange(await freshCode(), { code_verifier: pkce().verifier });
+    expect(r).toEqual({ status: 400, error: "invalid_grant" });
+  });
+  it("no code_verifier -> invalid_grant", async () => {
+    const r = await exchange(await freshCode(), { code_verifier: undefined });
+    expect(r).toEqual({ status: 400, error: "invalid_grant" });
+  });
+});
+
+describe("T27 redirect_uri at /token", () => {
+  it("a different redirect_uri -> invalid_grant", async () => {
+    const r = await exchange(await freshCode(), { redirect_uri: "https://claude.com/api/mcp/auth_callback" });
+    expect(r).toEqual({ status: 400, error: "invalid_grant" });
+  });
+});
+
+describe("T28 authorization code is single use", () => {
+  it("the second use -> invalid_grant", async () => {
+    const c = await freshCode();
+    expect((await exchange(c)).status).toBe(200);
+    expect(await exchange(c)).toEqual({ status: 400, error: "invalid_grant" });
+  });
+});
+
+describe("T29 authorization code lives 60 seconds", () => {
+  it("after 61 seconds -> invalid_grant; after 50 seconds it still works", async () => {
+    const late = await freshCode();
+    ageRows("auth_codes", "created_at", 61_000);
+    expect(await exchange(late)).toEqual({ status: 400, error: "invalid_grant" });
+    const inTime = await freshCode();
+    ageRows("auth_codes", "created_at", 50_000);
+    expect((await exchange(inTime)).status).toBe(200);
+  });
+});
+
+// ---- T30: PKCE S256 is required at /authorize ----
+describe("T30 /authorize without PKCE S256", () => {
+  for (const [label, pk] of [
+    ["no code_challenge", { code_challenge_method: "S256" }],
+    ["code_challenge_method=plain", { code_challenge: "abc", code_challenge_method: "plain" }]
+  ] as Array<[string, Record<string, string>]>) {
+    it(`${label} -> refused, no email form, nothing sent`, async () => {
+      const clientId = (await register([CLAUDE_REDIRECT])).body.client_id!;
+      const q = new URLSearchParams({
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: CLAUDE_REDIRECT,
+        ...pk
+      });
+      const get = await fetch(`${base}/authorize?${q}`);
+      expect(get.status).toBe(400);
+      expect(await get.text()).not.toContain("<form");
+      // Skipping the page and posting the email directly is refused too.
+      const post = await fetch(`${base}/authorize?${q}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ email: OWNER }).toString()
+      });
+      expect(post.status).toBe(400);
+      expect(await post.text()).not.toContain("<form");
+      expect(ctx.mailer.sent.length).toBe(0);
+    });
+  }
+});
+
+// ---- T31: at most 5 code emails per hour ----
+describe("T31 code email limit", () => {
+  it("the 6th request in one hour sends nothing and shows the same page", async () => {
+    const clientId = (await register([CLAUDE_REDIRECT])).body.client_id!;
+    const q = new URLSearchParams({
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: CLAUDE_REDIRECT,
+      code_challenge: pkce().challenge,
+      code_challenge_method: "S256"
+    });
+    const pageUrl = `${base}/authorize?${q}`;
+    const ask = async (): Promise<string> => {
+      const form = parseForms(await (await fetch(pageUrl)).text(), pageUrl)[0];
+      const r = await fetch(form.action, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ ...form.fields, email: OWNER }).toString()
+      });
+      expect(r.status).toBe(200);
+      // The session id is random on every page; everything else must match.
+      return (await r.text()).replace(/name="session" value="[^"]*"/, "");
+    };
+    let fifth = "";
+    for (let i = 0; i < 5; i++) fifth = await ask();
+    expect(ctx.mailer.sent.length).toBe(5);
+    const sixth = await ask();
+    expect(sixth).toContain("If this email can use Fitxa, a code is on its way.");
+    expect(sixth).toBe(fifth);
+    expect(ctx.mailer.sent.length).toBe(5);
+    // One hour later a code goes out again.
+    ageRows("code_emails", "sent_at", 60 * 60 * 1000);
+    await ask();
+    expect(ctx.mailer.sent.length).toBe(6);
+  });
+});
+
+// ---- T32: exactly five tools; no command, network or file module in src/ ----
+describe("T32 tools and imports", () => {
+  it("the MCP server exposes exactly the five tools of MQ1-1", async () => {
+    const clientId = (await register([CLAUDE_REDIRECT])).body.client_id!;
+    const call = await mcpClient((await signIn(clientId, CLAUDE_REDIRECT)).access);
+    const names = (await call("tools/list")).result!.tools!.map((t) => t.name).sort();
+    expect(names).toEqual(["create_project", "read_project", "restore_version", "save_project", "set_context"]);
+  });
+  it("src/ imports no child_process, dgram or net, and fs only in the store", async () => {
+    const fs = await import("node:fs");
+    const files = (fs.readdirSync("src", { recursive: true }) as string[]).filter((f) => f.endsWith(".ts"));
+    expect(files.length).toBeGreaterThan(5);
+    // static import, side-effect import, dynamic import() and require()
+    const imports = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'`]([^"'`]+)["'`]/g;
+    for (const f of files) {
+      const mods = [...fs.readFileSync(`src/${f}`, "utf8").matchAll(imports)].map((m) => m[1].replace(/^node:/, ""));
+      for (const m of mods) {
+        expect(["child_process", "dgram", "net"], `${f} imports ${m}`).not.toContain(m);
+        if (f !== "store.ts") expect(["fs", "fs/promises"], `${f} imports ${m}`).not.toContain(m);
       }
-      expect(okCodes.length).toBe(150);
-      expect(okCodes.every((c) => c === "ok")).toBe(true);
-      // Count REAL CALLS, not log rows (MQ1-2e): the five tools only, never the
-      // extra "handoff" marker rows. 1 create + 150 reads + 150 saves = 300.
-      const realCalls = (ctx2.store as unknown as {
-        db: { prepare(q: string): { all(...a: unknown[]): Array<{ n: number }> } };
-      })
-        .db.prepare(
-          `SELECT COUNT(*) AS n FROM calls WHERE author = ? AND tool IN ('read_project','save_project','create_project','set_context','restore_version')`
-        )
-        .all("Claude")[0];
-      expect(realCalls.n).toBe(300);
-      // The next call (#301) gets E_RATE with the fixed text (7.3).
-      const r301 = tClaude.save(id, version, { goal: "rate", now: "" });
-      expect(r301.code).toBe("E_RATE");
-      expect(r301.payload).toHaveProperty("text", "Too many calls. Try again in a few minutes.");
-      // Per-author limit: Grok Bot still works.
-      expect(tGrok.read({}).code).toBe("ok");
-    } finally {
-      ctx2.cleanup();
     }
   });
 });

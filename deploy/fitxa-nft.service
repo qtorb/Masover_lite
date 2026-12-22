@@ -1,0 +1,15 @@
+[Unit]
+Description=Outgoing network limits for user fitxa (own nftables table)
+After=nftables.service
+Before=fitxa.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/fitxa/fitxa.nft
+ExecReload=/usr/sbin/nft -f /etc/fitxa/fitxa.nft
+ExecStop=/usr/sbin/nft delete table inet fitxa
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=fitxa.service

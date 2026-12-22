@@ -1,12 +1,9 @@
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createMailer } from "./mailer.js";
 import { Store } from "./store.js";
 
 const cfg = loadConfig();
-mkdirSync(dirname(cfg.dbPath), { recursive: true });
 
 const store = new Store(cfg.dbPath);
 const app = createApp({ store, cfg, mailer: createMailer(cfg), rejectedRedirects: [] });

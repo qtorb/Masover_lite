@@ -1,3 +1,5 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import Database from "better-sqlite3";
 import {
   emptySheet,
@@ -14,6 +16,8 @@ export const HISTORY_KEEP = 20;
 export const READ_WINDOW_MS = 60 * 60 * 1000;
 export const RATE_LIMIT_CALLS = 300;
 export const RATE_WINDOW_MS = 60 * 60 * 1000;
+export const CODE_EMAIL_LIMIT = 5;
+export const CODE_EMAIL_WINDOW_MS = 60 * 60 * 1000;
 
 export interface ProjectRow {
   id: string;
@@ -51,6 +55,7 @@ export class Store {
   private db: Database.Database;
 
   constructor(dbPath: string) {
+    mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new Database(dbPath);
     this.db.pragma("journal_mode = WAL");
     this.migrate();
@@ -118,6 +123,10 @@ export class Store {
         code_hash TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS code_emails (
+        email TEXT NOT NULL,
+        sent_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS tokens (
         token_hash TEXT PRIMARY KEY,
@@ -680,6 +689,21 @@ export class Store {
       | undefined;
     if (!r) return null;
     return { client_id: r.client_id, author: r.author, redirect_uris: jparse<string[]>(r.redirect_uris, []) };
+  }
+
+  /** MQ1-3 2.2: true (and counted) if one more code email may go out this hour. */
+  takeCodeEmailSlot(email: string): boolean {
+    const now = Date.now();
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM code_emails WHERE sent_at <= ?").run(now - CODE_EMAIL_WINDOW_MS);
+      const row = this.db
+        .prepare("SELECT COUNT(*) AS n FROM code_emails WHERE email = ?")
+        .get(email) as { n: number };
+      if (row.n >= CODE_EMAIL_LIMIT) return false;
+      this.db.prepare("INSERT INTO code_emails (email, sent_at) VALUES (?, ?)").run(email, now);
+      return true;
+    });
+    return tx();
   }
 
   putCode(email: string, codeHash: string): void {

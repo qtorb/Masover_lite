@@ -847,3 +847,40 @@ describe("T34 failed code email", () => {
     expect(page.status).toBe(200);
   });
 });
+
+// ---- MQ1-6: what a client sees before sign-in ----
+describe("T35 GET /mcp", () => {
+  it("without a valid token: 401 that points to the resource metadata, like POST", async () => {
+    const seen = [];
+    for (const init of [{}, { headers: { authorization: "Bearer nope" } }, { method: "POST" }]) {
+      const r = await fetch(`${base}/mcp`, init);
+      seen.push({ status: r.status, challenge: r.headers.get("www-authenticate"), body: await r.text() });
+    }
+    expect(seen[0].status).toBe(401);
+    expect(seen[0].challenge).toBe(
+      `Bearer realm="fitxa", resource_metadata="${ctx.cfg.baseUrl}/.well-known/oauth-protected-resource"`
+    );
+    expect(seen[1]).toEqual(seen[0]);
+    expect(seen[2]).toEqual(seen[0]);
+  });
+  it("with a valid token: 405, only POST", async () => {
+    const clientId = (await register([CLAUDE_REDIRECT])).body.client_id!;
+    const { access } = await signIn(clientId, CLAUDE_REDIRECT);
+    const r = await fetch(`${base}/mcp`, { headers: { authorization: `Bearer ${access}` } });
+    expect(r.status).toBe(405);
+    expect(r.headers.get("allow")).toBe("POST");
+  });
+});
+
+describe("T36 resource metadata", () => {
+  it("answers the same at the root and at the /mcp path", async () => {
+    for (const path of ["", "/mcp"]) {
+      const r = await fetch(`${base}/.well-known/oauth-protected-resource${path}`);
+      expect(r.status, path).toBe(200);
+      expect(await r.json(), path).toEqual({
+        resource: `${ctx.cfg.baseUrl}/mcp`,
+        authorization_servers: [ctx.cfg.baseUrl]
+      });
+    }
+  });
+});

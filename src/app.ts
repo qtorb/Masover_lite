@@ -51,7 +51,8 @@ export function createApp(deps: AppDeps): Express {
       token_endpoint_auth_methods_supported: ["none"]
     });
   });
-  app.get("/.well-known/oauth-protected-resource", (_req, res) => {
+  // MQ1-6: also at the path form of RFC 9728 (resource path /mcp), which some clients ask for first.
+  app.get(["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"], (_req, res) => {
     res.json({
       resource: `${deps.cfg.baseUrl}/mcp`,
       authorization_servers: [deps.cfg.baseUrl]
@@ -113,7 +114,9 @@ export function createApp(deps: AppDeps): Express {
     }
   );
 
-  app.get("/mcp", (_req, res) => res.status(405).end());
+  // MQ1-6: without a valid token, the same 401 as POST, so a client that starts with
+  // GET learns that sign-in is needed. With one, 405: there is no GET stream.
+  app.get("/mcp", requireAuth(authDeps), (_req, res) => res.status(405).set("Allow", "POST").end());
   app.delete("/mcp", (_req, res) => res.status(405).end());
 
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
